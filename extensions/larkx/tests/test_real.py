@@ -113,6 +113,49 @@ class RealTest(unittest.TestCase):
         m = self.normalized(self.frame([self.message("9005", 4, tc.SerializeToString())]))[0]
         self.assertEqual(m["text"], "请看一下 示例文档 " + url)
 
+    def test_a_message_starting_with_a_pasted_address_keeps_it(self):
+        # "<address> 帮a下": the address is an A element whose text is the address; LarkAgentX's text was " 帮a下".
+        P, url = self.P, "https://git.example.com/group/project/merge_requests/6983"
+        anchor = self.anchor()
+        anchor.href, anchor.content = url, url
+        words = P.TextProperty()
+        words.content = " 帮a下"
+        tc = P.TextContent()
+        tc.text = " 帮a下"
+        for key, tag, prop in (("1", 6, anchor.SerializeToString()), ("2", 1, words.SerializeToString())):
+            tc.richText.elementIds.append(key)
+            element = tc.richText.elements.dictionary[key]
+            element.tag, element.property = tag, prop
+        self.assertEqual(self.decoders.decode_message_content(4, tc.SerializeToString())[0], " 帮a下")  # LarkAgentX alone
+        m = self.normalized(self.frame([self.message("9006", 4, tc.SerializeToString(), chat_type=1)]))[0]
+        self.assertEqual(m["text"], url + " 帮a下")
+
+    def test_a_chats_members_come_from_larkagentxs_pull_chat_chatters(self):
+        # chat_members asks through LarkAgentX's own api(): its cmd_map, request and response classes at the pin.
+        from larkx.client import LarkClient
+        from larkx.proto import gateway
+        from larkx_persona.real import RealBackend
+        _, req_cls, resp_cls = gateway.resolve_cmd("chats.PullChatChattersRequest")
+        asked = []
+
+        def post(packet):
+            asked.append(packet)
+            resp = resp_cls()
+            for user, name in (("7001", "示例联系人"), ("7002", "我的账号")):
+                resp.chatters[user].id, resp.chatters[user].name = user, name
+            out = self.P.Packet()
+            out.payload = resp.SerializeToString()
+            return out.SerializeToString()
+
+        client = LarkClient.__new__(LarkClient)
+        client._gateway_post = post
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = client
+        self.assertEqual(backend.chat_members("6001"), {"7001": "示例联系人", "7002": "我的账号"})
+        sent = req_cls()
+        sent.ParseFromString(asked[0].payload)
+        self.assertEqual((asked[0].cmd, sent.chatId, sent.needChatters), (44, "6001", True))
+
     def test_the_link_fields_real_py_reads_are_larkagentxs(self):
         # real.py reads an A element's href, content and textContent by number. LarkAgentX's proto.proto has no
         # AnchorProperty; its lark_all_pb2 has entities.RichTextElement.AnchorProperty. A pin bump that moves them

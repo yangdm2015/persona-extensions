@@ -410,6 +410,13 @@ class RealBackend:
         info = self._client.get_chat_info(chat) or {}
         return {"name": info.get("name") or "", "last_position": int(info.get("lastMessagePosition") or 0)}
 
+    def chat_members(self, chat):
+        """A chat's members as {user id: name} (chats.PullChatChattersRequest, LarkAgentX's cmd_map): a direct chat's two
+        people, or the user alone in the chat with oneself."""
+        resp = self._client.api("chats.PullChatChattersRequest", {"chatId": str(chat), "needChatters": True, "limit": 20})
+        chatters = (resp or {}).get("chatters") or {}
+        return {str(k): (v or {}).get("name") or "" for k, v in chatters.items()}
+
     def user_name(self, user, chat):
         return self._client.get_user_name(user, chat)
 

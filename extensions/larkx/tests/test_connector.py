@@ -33,6 +33,8 @@ class Backend:
         self.send_result = "m_new"
         self.send_error = None
         self.chats = {}
+        self.members = {}
+        self.members_error = set()
         self.older = {}
         self.restored = []
         self.restore_error = None
@@ -91,6 +93,11 @@ class Backend:
 
     def chat_info(self, chat):
         return self.chats.get(chat, {"name": "", "last_position": 0})
+
+    def chat_members(self, chat):
+        if chat in self.members_error:
+            raise RuntimeError("unreachable")
+        return self.members.get(chat, {})
 
     def user_name(self, user, chat):
         return {"u_a": "小明"}.get(user)
@@ -299,6 +306,36 @@ class ConnectorTest(unittest.TestCase):
         out = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "c9", "text": "好"}})
         self.assertIn("发给：小明〔私聊〕", out["summary"])
         self.assertEqual(out["action"]["visible"], "『小明』一个人")
+
+    def test_a_dm_where_only_i_spoke_is_named_after_its_other_member(self):
+        # A Feishu direct chat has no name, and with no message from the other person there is no sender to name it after.
+        self.sign_in()
+        self.backend.members["c8"] = {ME: "我的账号", "u_a": "成员名"}
+        self.c.on_message(message("m1", "c8", 1, sender=ME, text="在吗"))
+        self.assertEqual(self.c.store.chat("c8")["name"], "小明")  # the user lookup's name wins over the member list's
+        out = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "c8", "text": "好"}})
+        self.assertIn("发给：小明〔私聊〕", out["summary"])
+        self.assertEqual(out["action"]["visible"], "『小明』一个人")
+        self.assertNotIn(DM_UNKNOWN, self.c.tools_call({"name": "larkx_chats", "args": {}})["text"])
+
+    def test_a_dm_member_without_a_user_lookup_keeps_the_member_lists_name(self):
+        self.sign_in()
+        self.backend.members["c7"] = {ME: "我的账号", "u_z": "成员名"}
+        self.c.on_message(message("m1", "c7", 1, sender=ME, text="在吗"))
+        self.assertEqual(self.c.store.chat("c7")["name"], "成员名")
+
+    def test_a_dm_whose_members_cannot_be_told_apart_stays_unnamed(self):
+        self.sign_in()
+        self.backend.members["c6"] = {ME: "我的账号"}  # the chat with oneself
+        self.backend.members["c5"] = {ME: "我的账号", "u_a": "甲", "u_b": "乙"}  # not one other person
+        self.backend.members_error.add("c4")
+        for chat in ("c6", "c5", "c4"):
+            self.c.on_message(message("m_" + chat, chat, 1, sender=ME, text="备忘"))
+            self.assertEqual(self.c.store.chat(chat)["name"], "", chat)
+        self.backend.members["c3"] = {"": "", "u_a": "甲"}
+        self.c._account_id = ""  # not signed in: who is the user is unknown
+        self.c.on_message(message("m_c3", "c3", 1, sender=ME, text="备忘"))
+        self.assertEqual(self.c.store.chat("c3")["name"], "")
 
     def test_a_placeholder_name_from_0_1_is_cleared(self):
         path = os.path.join(self.dir.name, "old.db")
@@ -545,6 +582,14 @@ class NormalizeTest(unittest.TestCase):
         ids = [str(i) for i in range(1, len(elements) + 1)]
         return {"richText": {"elementIds": ids, "elements": {"dictionary": {
             i: {"tag": tag, "property": prop} for i, (tag, prop) in zip(ids, elements)}}}}
+
+    def test_a_message_starting_with_a_pasted_address_keeps_it(self):
+        # A message "<address> 帮a下": Feishu makes the address an A element whose text is the address; LarkAgentX's text
+        # was " 帮a下", the address gone.
+        url = "https://git.example.com/group/project/merge_requests/6983"
+        data = self.rich((6, self.prop((1, url), (2, url))), (1, self.prop((1, " 帮a下"))))
+        m = normalize({"msg_type": 4, "msg_type_name": "TEXT", "content": " 帮a下", "content_data": data}, self.key)
+        self.assertEqual(m["text"], url + " 帮a下")
 
     def test_a_pasted_doc_link_keeps_its_title_and_address(self):
         # 2026-11-12: LarkAgentX's text dropped the A element whole, so only the words before the link arrived.

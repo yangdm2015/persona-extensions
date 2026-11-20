@@ -80,6 +80,9 @@ class FixtureBackend:
     def chat_info(self, chat):
         return {"name": {"c_group": "示例群", "c_noisy": "示例大群"}.get(chat, "示例联系人"), "last_position": 0}
 
+    def chat_members(self, chat):
+        return {}
+
     def user_name(self, user, chat):
         return {"u_a": "示例联系人", "u_b": "示例同事"}.get(user)
 
