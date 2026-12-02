@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS messages (
   root TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '', at_me INTEGER NOT NULL DEFAULT 0,
   media TEXT NOT NULL DEFAULT '[]');
 CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat, position);
+CREATE INDEX IF NOT EXISTS messages_chat_at ON messages (chat, at);
 CREATE TABLE IF NOT EXISTS names (id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (key TEXT PRIMARY KEY, result TEXT);
 """
@@ -83,6 +84,13 @@ class Store:
         rows = self._all("SELECT * FROM messages WHERE %s ORDER BY position DESC, at DESC, seq DESC LIMIT ?" % where, *args, limit)
         return [_message(r) for r in reversed(rows)]
 
+    def latest(self, chat, limit):
+        """Up to limit newest messages of chat by time, oldest first, system ones left out. Topic replies carry no chat position (Feishu gives
+        them a negative one), so ordering by position would leave every one of them behind the chat's own messages."""
+        rows = self._all("SELECT * FROM messages WHERE chat = ? AND type != 'SYSTEM' ORDER BY at DESC, seq DESC LIMIT ?",
+                         chat, limit)
+        return [_message(r) for r in _chat_order(rows[::-1])]
+
     def oldest_position(self, chat):
         row = self._one("SELECT MIN(position) AS p FROM messages WHERE chat = ? AND position > 0", chat)
         return (row or {}).get("p") or 0
@@ -119,6 +127,21 @@ class Store:
 
     def finish_send(self, key, result):
         self._do("UPDATE sends SET result = ? WHERE key = ?", result, key)
+
+
+def _chat_order(rows):
+    """rows (by time, then as kept) with the chat's own messages of one second in their chat order: a catch-up keeps
+    them out of order. Topic replies have no chat position and keep their places."""
+    out, i = list(rows), 0
+    while i < len(out):
+        j = i
+        while j < len(out) and out[j]["at"] == out[i]["at"]:
+            j += 1
+        slots = [k for k in range(i, j) if (out[k]["position"] or 0) > 0]
+        for k, r in zip(slots, sorted((out[k] for k in slots), key=lambda r: r["position"])):
+            out[k] = r
+        i = j
+    return out
 
 
 def _message(row):

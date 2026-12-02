@@ -16,6 +16,7 @@ SECRETS = "connector.secrets."
 INBOX_DAYS = 3
 INBOX_MOST = 200
 CONTEXT_LINES = 8
+INBOX_WINDOW = 200  # newest messages read to tell which ones the user has answered
 # An archive call reads this many messages at most, whatever the number of chats it asks for.
 ARCHIVE_ROWS = 500
 THREAD_MOST = 50
@@ -560,27 +561,31 @@ class Connector:
         return {"things": things}
 
     def _thing(self, chat):
-        recent = self.store.messages(chat["id"], 0, CONTEXT_LINES)
-        recent = [m for m in recent if m["type"] != "SYSTEM"]
-        if not recent:
+        window = self.store.latest(chat["id"], INBOX_WINDOW)
+        if not window:
             return None
-        last = recent[-1]
         dm = chat["kind"] == "dm"
-        unanswered = []
-        for m in reversed(recent):
-            if m["mine"]:
-                break
-            unanswered.append(m)
+        addressed = _addressed(window, dm)
+        unanswered = _unanswered(window, dm, addressed)
         mentioned = any(m["at_me"] for m in unanswered)
         kind = "dm" if dm else ("mention" if mentioned else "group")
-        if last["mine"]:
+        if not unanswered:
             return self._ruled({"thread": chat["id"], "kind": kind, "done": "replied", "why": "你后来回复了"}, "fyi")
+        # A group's item shows the newest unanswered message addressed to the user, else the newest unanswered one (a
+        # direct chat's the newest): a topic reply too, which the chat's own order (by position) never reached, so an @
+        # in a topic left the item on an older message.
+        last = unanswered[-1] if dm else next((m for m in reversed(unanswered) if addressed[m["id"]]), unanswered[-1])
+        recent = window[-CONTEXT_LINES:]
+        if last not in recent:
+            recent = [last] + window[-(CONTEXT_LINES - 1):]
         title = _title(chat)
         thing = {
             "thread": chat["id"], "kind": kind, "title": title, "sender": last["sender_name"],
             "label": {"dm": "私聊", "mention": "群里 @ 了你", "group": "群消息"}[kind],
-            "preview": last["text"][:200], "context": "\n".join(_line(m) for m in recent),
-            "at": rfc3339(last["at"]), "last": str(last["position"] or last["id"]),
+            "preview": last["text"][:200], "context": "\n".join(_context_line(m) for m in recent),
+            # The chat's latest activity: the shown message may be an earlier one once a later one is answered, and the
+            # hub takes a move no older than the item's, so that the item follows it back.
+            "at": rfc3339(window[-1]["at"]), "last": _move(last),
             "can_reply": True,
             "reply_to": ("回复会以你本人的身份发给『%s』" % title) if dm else ("回复会以你本人的身份发到群『%s』，群里所有人都能看到" % title),
             "tags": [{"key": "chat", "value": chat["id"], "name": title}],
@@ -831,6 +836,62 @@ def agent_request(text):
 
 def _kind_label(kind):
     return "私聊" if kind == "dm" else "群"
+
+
+def _root(m):
+    root = m.get("root") or ""
+    return "" if root == "0" else root
+
+
+def _addressed(window, dm):
+    """Group messages addressed to the user, by id: an @ of the user, or a later message in a topic where an @ of the
+    user is still unanswered at that point. None in a direct chat (all of it is)."""
+    addressed, at_topics = {}, set()
+    for m in [] if dm else window:
+        root = _root(m)
+        if m["mine"]:
+            if root:
+                at_topics.discard(root)
+            else:
+                at_topics.clear()
+            continue
+        if m["at_me"]:
+            at_topics.add(root or m["id"])
+        addressed[m["id"]] = m["at_me"] or bool(root) and root in at_topics
+    return addressed
+
+
+def _unanswered(window, dm, addressed):
+    """Others' messages, oldest first, that the user has not answered since. In a direct chat anything the user says
+    answers all before it. In a group, what the user says in the chat itself does (a reply from the inbox goes there);
+    a reply in a topic answers that topic, and the chatter not addressed to the user."""
+    out, spoke, spoke_in_chat, answered = [], False, False, set()
+    for m in reversed(window):
+        root = _root(m)
+        if m["mine"]:
+            spoke = True
+            if root:
+                answered.add(root)
+            else:
+                spoke_in_chat = True
+        elif dm or not addressed[m["id"]]:
+            if not spoke:
+                out.append(m)
+        elif not (spoke_in_chat or (root or m["id"]) in answered):
+            out.append(m)
+    return out[::-1]
+
+
+def _move(m):
+    """A message's move: its chat position, or its id for a topic reply (every one of which has the same non-positive
+    position, so the position would make a later reply look like one already seen)."""
+    position = m.get("position") or 0
+    return str(position) if position > 0 else str(m["id"])
+
+
+def _context_line(m):
+    line = _line(m)
+    return "（话题回复）" + line if _root(m) else line
 
 
 def _line(m):

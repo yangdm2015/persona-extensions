@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from larkx_persona.connector import DM_UNKNOWN, KEEP_DAYS, Connector  # noqa: E402
+from larkx_persona.connector import DM_UNKNOWN, KEEP_DAYS, Connector, rfc3339  # noqa: E402
 from larkx_persona.real import normalize  # noqa: E402
 from larkx_persona.store import Store  # noqa: E402
 from larkx_persona.wire import RpcError  # noqa: E402
@@ -193,6 +193,145 @@ class ConnectorTest(unittest.TestCase):
         self.c.on_message(message("m2", "g1", 2, kind="group", sender=ME))
         self.c.on_message(message("m3", "g1", 3, kind="group"))
         self.assertEqual(self.thing("g1")["kind"], "group")
+
+    def test_an_at_in_a_topic_moves_the_item_to_it(self):
+        # Feishu gives every topic reply the same negative position: the 12-02 group, as it came in.
+        self.sign_in()
+        t = time.time() - 3600
+        g = lambda *a, **k: self.c.on_message(message(*a, kind="group", **k))
+        g("r1", "g1", 1438, sender="u_gao", text="@我 能多次重试吗", at_me=True, at=t)
+        g("a1", "g1", -3, sender=ME, text="想重试几次", root="r1", at=t + 60)
+        g("a2", "g1", -3, sender="u_gao", text="最多 3 次", root="r1", at=t + 120)
+        g("a3", "g1", -3, sender=ME, text="试试这个开关", root="r1", at=t + 600)
+        g("h1", "g1", 1439, sender="u_hong", text="@我 invalid URL 为什么", at_me=True, at=t + 1200)
+        g("h2", "g1", -3, sender=ME, text="我看看", root="h1", at=t + 1500)
+        self.assertEqual(self.thing("g1")["done"], "replied")
+        g("a4", "g1", -3, sender="u_gao", text="@我 配置了3次，好像只重试了2次", root="r1", at_me=True, at=t + 2000)
+        thing = self.thing("g1")
+        self.assertNotIn("done", thing)
+        self.assertEqual((thing["kind"], thing["last"], thing["preview"]), ("mention", "a4", "@我 配置了3次，好像只重试了2次"))
+        self.assertEqual(thing["at"], rfc3339(t + 2000))
+        self.assertIn({"key": "sender", "value": "u_gao", "name": thing["sender"]}, thing["tags"])
+        self.assertIn("（话题回复）", thing["context"].splitlines()[-1])
+        g("a5", "g1", -3, sender="u_gao", text="@我 还有，失败后会立即重试吗", root="r1", at_me=True, at=t + 2100)
+        self.assertEqual(self.thing("g1")["last"], "a5")  # a later reply in the topic is a new move, not "-3" again
+        g("a6", "g1", -3, sender=ME, text="修了，再试试", root="r1", at=t + 2400)
+        self.assertEqual(self.thing("g1")["done"], "replied")
+
+    def test_answering_one_topic_leaves_another_waiting(self):
+        self.sign_in()
+        t = time.time() - 3600
+        g = lambda *a, **k: self.c.on_message(message(*a, kind="group", **k))
+        g("h1", "g1", 10, sender="u_hong", text="@我 这个报错为什么", at_me=True, at=t)
+        g("r1", "g1", 11, sender="u_gao", text="这里能重试吗", at=t + 60)
+        g("a1", "g1", -3, sender=ME, text="可以", root="r1", at=t + 120)
+        thing = self.thing("g1")
+        self.assertEqual((thing["kind"], thing["last"], thing["preview"]), ("mention", "10", "@我 这个报错为什么"))
+        g("h2", "g1", -3, sender=ME, text="我看看", root="h1", at=t + 180)
+        self.assertEqual(self.thing("g1")["done"], "replied")
+
+    def test_an_earlier_at_left_unanswered_comes_back_with_the_latest_time(self):
+        self.sign_in()
+        t = time.time() - 3600
+        g = lambda *a, **k: self.c.on_message(message(*a, kind="group", **k))
+        g("h1", "g1", 10, sender="u_hong", text="@我 这个报错为什么", at_me=True, at=t)
+        g("r1", "g1", 11, sender="u_gao", text="@我 能重试吗", at_me=True, at=t + 60)
+        self.assertEqual(self.thing("g1")["last"], "11")
+        g("a1", "g1", -3, sender=ME, text="可以", root="r1", at=t + 120)
+        thing = self.thing("g1")
+        # Back to the @ still waiting, at the chat's latest time: an older time would never move the hub's item.
+        self.assertEqual((thing["kind"], thing["last"], thing["preview"]), ("mention", "10", "@我 这个报错为什么"))
+        self.assertEqual(thing["at"], rfc3339(t + 120))
+
+    def test_the_shown_at_stays_in_the_context_and_chatter_does_not_replace_it(self):
+        self.sign_in()
+        t = time.time() - 3600
+        g = lambda *a, **k: self.c.on_message(message(*a, kind="group", **k))
+        g("h1", "g1", 1, sender="u_hong", text="@我 看下这个", at_me=True, at=t)
+        for i in range(12):
+            g("c%d" % i, "g1", 2 + i, sender="u_li", text="闲聊 %d" % i, at=t + 10 + i)
+        thing = self.thing("g1")
+        self.assertEqual((thing["kind"], thing["last"]), ("mention", "1"))
+        lines = thing["context"].splitlines()
+        self.assertEqual(len(lines), 8)
+        self.assertIn("@我 看下这个", lines[0])
+        self.assertIn("闲聊 11", lines[-1])
+
+    def test_a_follow_up_in_a_topic_that_at_the_user_waits_for_a_reply_there(self):
+        self.sign_in()
+        t = time.time() - 3600
+        g = lambda *a, **k: self.c.on_message(message(*a, kind="group", **k))
+        g("r1", "g1", 5, sender="u_gao", text="开个话题", at=t)
+        g("a1", "g1", -3, sender="u_gao", text="@我 看看", root="r1", at_me=True, at=t + 10)
+        g("a2", "g1", -3, sender="u_gao", text="补充：日志在这", root="r1", at=t + 20)
+        g("x1", "g1", 6, sender="u_li", text="另一个话题", at=t + 30)
+        g("x2", "g1", -3, sender=ME, text="收到", root="x1", at=t + 40)
+        thing = self.thing("g1")
+        # The follow-up is addressed too: it is the item's newest move.
+        self.assertEqual((thing["kind"], thing["last"], thing["preview"]), ("mention", "a2", "补充：日志在这"))
+        g("a3", "g1", -3, sender=ME, text="看了", root="r1", at=t + 50)
+        self.assertEqual(self.thing("g1")["done"], "replied")
+        g("a4", "g1", -3, sender="u_gao", text="谢谢", root="r1", at=t + 60)
+        thing = self.thing("g1")
+        self.assertEqual((thing["kind"], thing["last"], thing["tier"]), ("group", "a4", "noise"))
+
+    def test_a_reply_in_the_chat_answers_an_at_in_a_topic(self):
+        # A reply sent from the inbox goes to the chat itself, not the topic.
+        self.sign_in()
+        t = time.time() - 3600
+        g = lambda *a, **k: self.c.on_message(message(*a, kind="group", **k))
+        g("r1", "g1", 5, sender="u_gao", text="话题", at=t)
+        g("a1", "g1", -3, sender="u_gao", text="@我 看看", root="r1", at_me=True, at=t + 10)
+        self.assertEqual(self.thing("g1")["last"], "a1")
+        g("m1", "g1", 6, sender=ME, text="看了", at=t + 20)
+        self.assertEqual(self.thing("g1")["done"], "replied")
+
+    def test_system_messages_do_not_push_an_at_out(self):
+        self.sign_in()
+        t = time.time() - 3600
+        g = lambda *a, **k: self.c.on_message(message(*a, kind="group", **k))
+        g("h1", "g1", 1, sender="u_hong", text="@我 看下", at_me=True, at=t)
+        for i in range(250):
+            g("s%d" % i, "g1", 2 + i, sender="", text="入群", msg_type="SYSTEM", at=t + 1 + i)
+        self.assertEqual(self.thing("g1")["last"], "1")
+
+    def test_messages_in_one_second_keep_the_chats_order(self):
+        self.sign_in()
+        t = time.time() - 3600
+        self.c.on_message(message("m2", "c1", 101, sender=ME, text="好", at=t))
+        self.c.on_message(message("m1", "c1", 100, text="在吗", at=t))
+        self.assertEqual(self.thing("c1")["done"], "replied")
+
+    def test_a_direct_chat_shows_its_newest_message(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, text="@我 卡片", at_me=True))
+        self.c.on_message(message("m2", "c1", 2, text="又一条"))
+        self.assertEqual(self.thing("c1")["last"], "2")
+
+    def test_an_at_on_a_topics_first_message_addresses_its_replies(self):
+        self.sign_in()
+        t = time.time() - 3600
+        g = lambda *a, **k: self.c.on_message(message(*a, kind="group", **k))
+        g("r1", "g1", 5, sender="u_gao", text="@我 能重试吗", at_me=True, at=t)
+        g("a1", "g1", -3, sender="u_gao", text="补充一下", root="r1", at=t + 10)
+        g("x1", "g1", -3, sender=ME, text="别的", root="x0", at=t + 20)
+        self.assertEqual(self.thing("g1")["last"], "a1")
+
+    def test_one_second_of_chat_and_topic_keeps_the_order_they_came_in(self):
+        self.sign_in()
+        t = time.time() - 3600
+        g = lambda *a, **k: self.c.on_message(message(*a, kind="group", **k))
+        g("m1", "g1", 100, sender="u_gao", text="@我 看看", at_me=True, at=t)
+        g("m2", "g1", -3, sender=ME, text="好", root="m1", at=t)
+        self.assertEqual(self.thing("g1")["done"], "replied")
+        g("n1", "g2", 100, sender=ME, text="在", at=t)
+        g("n2", "g2", -3, sender="u_gao", text="@我 话题里问", root="r9", at_me=True, at=t)
+        self.assertEqual(self.thing("g2")["last"], "n2")
+
+    def test_a_chat_message_keeps_its_position_as_its_move(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "g1", 7, kind="group", at_me=True))
+        self.assertEqual(self.thing("g1")["last"], "7")
 
     def test_old_chats_leave_the_inbox(self):
         self.sign_in()
