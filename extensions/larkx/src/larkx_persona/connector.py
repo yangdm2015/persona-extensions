@@ -1162,8 +1162,7 @@ class Connector:
                 self.store.mute_chat(chat["id"], mute, now)
                 chat = self.store.chat(chat["id"]) or dict(chat, mute=mute, checked_at=now)
             if chat["kind"] == "dm":
-                recent = self.store.messages(chat["id"], 0, CONTEXT_LINES)
-                scopes = {"": [m for m in recent if m["type"] != "SYSTEM"]}
+                scopes = {"": self.store.latest(chat["id"], CONTEXT_LINES)}
             else:
                 scopes = self.store.inbox_topics(chat["id"], since, CONTEXT_LINES)
             for root, recent in scopes.items():

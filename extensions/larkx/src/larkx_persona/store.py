@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS messages (
   media TEXT NOT NULL DEFAULT '[]', mentions TEXT NOT NULL DEFAULT '[]', markdown TEXT NOT NULL DEFAULT '',
   in_topic INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat, position);
+CREATE INDEX IF NOT EXISTS messages_chat_at ON messages (chat, at);
 CREATE INDEX IF NOT EXISTS messages_topic ON messages (chat, root) WHERE root NOT IN ('', '0');
 CREATE TABLE IF NOT EXISTS names (id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (key TEXT PRIMARY KEY, result TEXT);
@@ -113,6 +114,13 @@ class Store:
         rows = self._all("SELECT * FROM messages WHERE %s ORDER BY position DESC, at DESC, seq DESC LIMIT ?" % where, *args, limit)
         return [_message(r) for r in reversed(rows)]
 
+    def latest(self, chat, limit):
+        """Up to limit newest messages of chat by time, oldest first, system ones left out. Replies in a thread carry no
+        chat position (Feishu gives them a non-positive one), so ordering by position would leave them behind."""
+        rows = self._all("SELECT * FROM messages WHERE chat = ? AND type != 'SYSTEM' ORDER BY at DESC, seq DESC LIMIT ?",
+                         chat, limit)
+        return [_message(r) for r in _chat_order(rows[::-1])]
+
     def inbox_topics(self, chat, since, limit):
         """Recent group messages partitioned by topic, with the empty key for chat-level traffic."""
         # Ranked by time, not position: every reply inside a topic shares one non-positive position.
@@ -192,6 +200,21 @@ class Store:
         """Gives key back when its send certainly did not happen (a file did not upload, nothing was sent), so the
         same request may run again. A send with a result keeps it."""
         self._do("DELETE FROM sends WHERE key = ? AND result IS NULL", key)
+
+
+def _chat_order(rows):
+    """rows (by time, then as kept) with the chat's own messages of one second in their chat order: a catch-up keeps
+    them out of order. Thread replies have no chat position and keep their places."""
+    out, i = list(rows), 0
+    while i < len(out):
+        j = i
+        while j < len(out) and out[j]["at"] == out[i]["at"]:
+            j += 1
+        slots = [k for k in range(i, j) if out[k]["position"] > 0]
+        for k, r in zip(slots, sorted((out[k] for k in slots), key=lambda r: r["position"])):
+            out[k] = r
+        i = j
+    return out
 
 
 def _message(row):

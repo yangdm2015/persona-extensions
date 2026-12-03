@@ -380,6 +380,26 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(thing["preview"], "Third reply")
         self.assertIn({"key": "sender", "value": "u_b", "name": thing["sender"]}, thing["tags"])
 
+    def test_a_thread_reply_in_a_direct_chat_reaches_the_inbox(self):
+        # A thread reply has a non-positive position, which must not rank it behind the chat's own messages.
+        self.sign_in()
+        t = time.time() - 600
+        self.c.on_message(message("m1", "c1", 1, text="在吗", at=t))
+        self.c.on_message(message("m2", "c1", 2, sender=ME, text="在", at=t + 10))
+        self.c.on_message(message("r1", "c1", -3, text="话题里问一下", root="m1", at=t + 20))
+        thing = self.thing("c1")
+        self.assertNotIn("done", thing)
+        self.assertEqual((thing["last"], thing["preview"]), ("r1", "话题里问一下"))
+        self.c.on_message(message("r2", "c1", -3, sender=ME, text="看了", root="m1", at=t + 30))
+        self.assertEqual(self.thing("c1")["done"], "replied")
+
+    def test_messages_in_one_second_keep_the_chats_order(self):
+        self.sign_in()
+        t = time.time() - 600
+        self.c.on_message(message("m2", "c1", 101, sender=ME, text="好", at=t))
+        self.c.on_message(message("m1", "c1", 100, text="在吗", at=t))
+        self.assertEqual(self.thing("c1")["done"], "replied")
+
     def test_a_stale_mute_state_is_refreshed_and_a_failure_falls_back_to_unknown(self):
         self.sign_in()
         self.backend.chats["g1"] = {"name": "项目群", "last_position": 0, "mute": "normal"}
