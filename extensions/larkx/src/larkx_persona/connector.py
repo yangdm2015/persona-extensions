@@ -805,7 +805,9 @@ class Connector:
 
     def _dm_peer_name(self, chat):
         """The other person of a direct chat, from its members: a Feishu direct chat has no name of its own, and one where
-        only the user has spoken gives no sender to name it after. Exactly one member besides the user, or nothing."""
+        only the user has spoken gives no sender to name it after. Exactly one member besides the user, or nothing.
+        Its name: one known here (which includes the real name the member list just gave), else Feishu's user lookup,
+        else the member's nickname."""
         if not self._account_id:
             return ""
         others = [m for m in self._chat_members_cached(chat) if m.get("id") and m["id"] != self._account_id]

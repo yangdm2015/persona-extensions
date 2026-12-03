@@ -1008,11 +1008,24 @@ class ConnectorTest(unittest.TestCase):
         self.sign_in()
         self.backend.members["c8"] = [{"id": ME, "name": "我的账号"}, {"id": "u_a", "name": "成员名", "real_name": "成员名"}]
         self.c.on_message(message("m1", "c8", 1, sender=ME, text="在吗"))
-        self.assertEqual(self.c.store.chat("c8")["name"], "小明")  # the user lookup's name wins over the member list's
+        # u_a is no numeric id, so the member list's real name is not kept as known: the user lookup names the chat.
+        self.assertEqual(self.c.store.chat("c8")["name"], "小明")
         out = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "c8", "text": "好"}})
         self.assertIn("发给：小明〔私聊〕", out["summary"])
         self.assertEqual(out["action"]["visible"], "『小明』一个人")
         self.assertNotIn(DM_UNKNOWN, self.c.tools_call({"name": "larkx_chats", "args": {}})["text"])
+
+    def test_a_dm_with_a_numeric_member_id_takes_the_member_lists_real_name(self):
+        # A real Feishu id: the member list's real name is kept as the person's name, so it names the chat.
+        self.sign_in()
+        self.backend.members["c9"] = [{"id": ME, "name": "我的账号"}, {"id": "7001", "name": "群昵称", "real_name": "真名"}]
+        self.c.on_message(message("m1", "c9", 1, sender=ME, text="在吗"))
+        self.assertEqual(self.c.store.chat("c9")["name"], "真名")
+        # Without a real name there, the user lookup names it, not the group nickname.
+        self.backend.members["c10"] = [{"id": ME, "name": "我的账号"}, {"id": "7002", "name": "群昵称"}]
+        with mock.patch.object(self.backend, "user_name", return_value="查到的名字"):
+            self.c.on_message(message("m2", "c10", 1, sender=ME, text="在吗"))
+        self.assertEqual(self.c.store.chat("c10")["name"], "查到的名字")
 
     def test_a_dm_member_without_a_user_lookup_keeps_the_member_lists_name(self):
         self.sign_in()
