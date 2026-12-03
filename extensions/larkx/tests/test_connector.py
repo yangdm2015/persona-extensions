@@ -171,7 +171,13 @@ class ConnectorTest(unittest.TestCase):
         self.c = Connector(self.backend, Store(os.path.join(self.dir.name, "x.db")), self.hub)
         self.addCleanup(self.c.close)
 
-    def sign_in(self):
+    def sign_in(self, catch_up=True):
+        if not catch_up:
+            # The catch-up that signing in starts runs on its own thread and may ask for any chat's info at any time:
+            # tests that count the inbox's own chat_info calls leave it out.
+            patcher = mock.patch.object(self.c, "catch_up")
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.c._ready.set()
         self.backend.poll = "done"
         self.assertTrue(self.c.login_step({"step": "scan"})["done"])
@@ -181,7 +187,7 @@ class ConnectorTest(unittest.TestCase):
         return next(t for t in self.c.inbox_collect({})["things"] if t["thread"] == thread)
 
     def test_a_dm_waits_until_the_user_answers(self):
-        self.sign_in()
+        self.sign_in(catch_up=False)
         self.c.on_message(message("m1", "c1", 1))
         self.backend.chat_info_calls.clear()
         thing = self.thing("c1")
@@ -206,7 +212,7 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("tier", thing)
 
     def test_a_muted_group_without_a_mention_is_not_collected_but_is_archived(self):
-        self.sign_in()
+        self.sign_in(catch_up=False)
         self.backend.chats["g1"] = {"name": "安静群", "last_position": 0, "mute": "muted"}
         self.c.on_message(message("m1", "g1", 1, kind="group"))
         self.backend.chat_info_calls.clear()
@@ -420,7 +426,7 @@ class ConnectorTest(unittest.TestCase):
         self.assertGreater(row["checked_at"], checked_at)
 
     def test_mute_refresh_is_bounded_and_later_polls_cover_the_rest(self):
-        self.sign_in()
+        self.sign_in(catch_up=False)
         for i in range(4):
             chat = "g%d" % i
             self.backend.chats[chat] = {"name": "群%d" % i, "last_position": 0}
