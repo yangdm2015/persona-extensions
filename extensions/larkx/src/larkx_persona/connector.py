@@ -135,13 +135,49 @@ TOOLS = [
 
 
 def _mentions(args, text):
-    if not args.get("mentions"):
+    """inbox_reply's mentions: each gives both its id and its name, checked as larkx_send checks them."""
+    given = args.get("mentions")
+    if not given:
         return []
+    if not isinstance(given, list) or len(given) > 100 or not all(isinstance(m, dict) for m in given):
+        raise RpcError("mentions 要是 [{id, name}] 的列表，最多 100 人", "invalid_params")
+    uid = lambda v: str(v).strip() if isinstance(v, (str, int)) and not isinstance(v, bool) else ""
+    return _checked_mentions([{"id": uid(m.get("id")), "name": m.get("name") if isinstance(m.get("name"), str) else ""}
+                              for m in given], text)
+
+
+def _checked_mentions(out, text):
+    """mentions, each person once, refused unless every one comes out as an @ element of text: the send would drop a
+    repeated id or a name the text has only inside code or a link, and the card lists everyone it is given."""
+    by_id, by_name = {}, {}
+    for m in out:
+        if any(_breaks_line(c) for c in m["name"]):
+            raise RpcError("@%s：名字里不能有换行或控制字符。" % _one_line(m["name"]), "invalid_params")
+        if m["id"] in by_id and by_id[m["id"]] != m["name"]:
+            raise RpcError("id %s 在 mentions 里写了两次（%s、%s），只写一次。" % (m["id"], by_id[m["id"]], m["name"]), "invalid_params")
+        if m["name"] in by_name and by_name[m["name"]] != m["id"]:
+            raise RpcError("@%s：mentions 里两个人（%s、%s）都叫这个名字，没法分清正文里的 @ 是谁。" % (m["name"], by_name[m["name"]], m["id"]),
+                           "invalid_params")
+        by_id[m["id"]], by_name[m["name"]] = m["name"], m["id"]
+    out = [{"id": uid, "name": name} for uid, name in by_id.items()]
     try:
-        parse_markdown_rich_text(text, args.get("mentions") or [])
+        at = _at_ids(parse_markdown_rich_text(text, out)[0])
     except ValueError as e:
-        raise RpcError(str(e), "invalid_params") from e
-    return args.get("mentions") or []
+        if not str(e).startswith(_NO_AT_WRITTEN):
+            raise RpcError(str(e), "invalid_params") from e
+        at = set()
+    missing = [m["name"] for m in out if m["id"] not in at]
+    if missing:
+        raise RpcError("正文里要写上 %s（不能只在代码或链接里），才知道 @ 在哪里。" % "、".join("@" + n for n in missing), "invalid_params")
+    return out
+
+
+def _comes_out_as_at(text, uid, name):
+    """True when text written with this one mention would carry an @ element for it."""
+    try:
+        return uid in _at_ids(parse_markdown_rich_text(text, [{"id": uid, "name": name}])[0])
+    except ValueError:
+        return False
 
 
 def _mention_line(mentions):
@@ -193,10 +229,8 @@ class Connector:
         self.hooks = None
         # Directories no picture or file may be sent from: the program's data directory (main.py sets it).
         self.private_dirs = ()
-        # The files each confirmation card showed (CARD_SECONDS, CARD_MOST): {card key: (shown at, [fingerprint])}.
+        # What each confirmation card showed (CARD_SECONDS, CARD_MOST): {card key: (shown at, [fingerprint], [mention])}.
         self._cards = {}
-        # The people each card showed for mentions given by id or name alone: {card key: (shown at, [mention])}.
-        self._mention_cards = {}
         self._cards_lock = threading.Lock()
         self.store = store
         self.hub = hub
@@ -309,6 +343,7 @@ class Connector:
             self._own_chats = {}
             self._members_cache = {}
             self._account_gen += 1
+        self._drop_cards()
         self._stop.set()
         self._stop = threading.Event()
         self._linked.clear()
@@ -918,7 +953,7 @@ class Connector:
             chat = _required(args, "chat")
             row = self.store.chat(chat) or {}
             kind = row.get("kind") or "group"
-            title = row.get("name") or (DM_UNKNOWN if kind == "dm" and row else chat)
+            title = _one_line(row.get("name")) or (DM_UNKNOWN if kind == "dm" and row else _one_line(chat))
             if kind == "dm" and not row.get("name"):
                 where = "这个私聊里的对方（还不知道是谁）"
             else:
@@ -930,21 +965,21 @@ class Connector:
             mentions = self._resolve_mentions(args, text, chat=chat)
         elif name == "larkx_send_dm":
             user = _required(args, "user")
-            title = self.store.name(user) or user
+            mentions = self._resolve_mentions(args, text, peer=user)  # first: it may learn the person's name
+            title = _one_line(self.store.name(user)) or _one_line(user)
             where = "『%s』一个人" % title
             target = "%s〔私聊〕" % title
-            mentions = self._resolve_mentions(args, text, peer=user)
         else:
             raise RpcError("没有这个操作：%s" % name)
-        if _needs_lookup(args.get("mentions")):
-            self._remember_mentions(name, args, mentions)
         quoted += _mention_line(mentions)
         if not specs:
+            if _needs_lookup(args.get("mentions")):
+                self._remember_card(name, args, [], mentions)
             summary = "以你本人的身份发飞书消息\n发给：%s\n%s内容（全文）：\n%s" % (target, quoted, text)
             return {"action": {"name": name, "visible": where}, "summary": summary}
         # Read here, never uploaded here: the card shows what will be sent, and actions.do sends only that.
         media = _loaded(specs, self.private_dirs)
-        self._remember_card(name, args, media)
+        self._remember_card(name, args, media, mentions)
         lines = [line for item in media for line in outbound.card_lines(item)]
         order = (["文字"] if text else []) + ["图片" if item["kind"] == "image" else "文件" for item in media]
         lines.append("按%s的顺序发，每样各是一条消息" % "、".join(order) if len(order) > 1 else "只发这一条消息")
@@ -953,36 +988,25 @@ class Connector:
         summary = "以你本人的身份发飞书消息\n发给：%s\n%s%s\n%s" % (target, quoted, "\n".join(lines), body)
         return {"action": {"name": name, "visible": where}, "summary": summary}
 
-    def _remember_card(self, name, args, media):
+    def _remember_card(self, name, args, media, mentions):
+        """What a card showed, for actions.do to send just that: the files (fingerprints) and the people to @, as
+        resolved for the card. Kept only once the card is certain to be shown."""
         now = time.time()
         with self._cards_lock:
-            for key in [k for k, (at, _) in self._cards.items() if now - at > CARD_SECONDS]:
+            for key in [k for k, shown in self._cards.items() if now - shown[0] > CARD_SECONDS]:
                 del self._cards[key]
             while len(self._cards) >= CARD_MOST:
                 del self._cards[min(self._cards, key=lambda k: self._cards[k][0])]
-            self._cards[_card_key(name, args)] = (now, [outbound.fingerprint(item) for item in media])
+            self._cards[_card_key(name, args)] = (now, [outbound.fingerprint(item) for item in media],
+                                                  [dict(m) for m in mentions])
 
-    def _remember_mentions(self, name, args, mentions):
-        """The people a card showed for mentions given by id or name alone: actions.do sends to them, not to whoever
-        the chat's members or recent messages would give by then."""
-        now = time.time()
-        with self._cards_lock:
-            for key in [k for k, (at, _) in self._mention_cards.items() if now - at > CARD_SECONDS]:
-                del self._mention_cards[key]
-            while len(self._mention_cards) >= CARD_MOST:
-                del self._mention_cards[min(self._mention_cards, key=lambda k: self._mention_cards[k][0])]
-            self._mention_cards[_card_key(name, args)] = (now, [dict(m) for m in mentions])
-
-    def _mentions_to_send(self, name, args, text, chat=None, peer=None):
-        """The mentions actions.do sends: those with both halves as given, the others as the card showed them."""
-        if not _needs_lookup(args.get("mentions")):
-            return self._resolve_mentions(args, text, chat=chat, peer=peer)
-        with self._cards_lock:
-            shown = self._mention_cards.get(_card_key(name, args))
-        if shown is None or time.time() - shown[0] > CARD_SECONDS:
-            raise RpcError("没有找到这次发送的确认卡（可能已过期或插件重启过），什么都没有发出；请重新发起，让用户在手机上再确认一次。",
-                           "invalid_params")
-        return [dict(m) for m in shown[1]]
+    def _to_send(self, name, args, text, specs, chat=None, peer=None):
+        """(media, mentions, the card taken) for actions.do. A send with files, or with a mention given by id or name
+        alone, sends what its card showed: the card is taken, and the people on it are not looked up again. Others
+        need no card: their mentions are given whole and resolve the same way every time."""
+        if specs or _needs_lookup(args.get("mentions")):
+            return self._confirmed(name, args, specs)
+        return [], self._resolve_mentions(args, text, chat=chat, peer=peer), None
 
     def _reply_to(self, args, chat):
         """reply_to, checked: a message id, of this chat when it is a message seen here."""
@@ -997,13 +1021,11 @@ class Connector:
             raise RpcError("reply_to 的这条消息不在这个会话里：回复要发在它所在的会话。", "invalid_params")
         return reply_to
 
-    def _confirmed(self, name, args, specs, key):
-        """The files of a confirmed card, read again: (media, the card taken). Refused, before anything is claimed or
-        uploaded, when no card showed them or a file is not what the card showed. A card is taken once, under the
-        lock, so two sends at the same time cannot both use one confirmation."""
-        if self.store.claimed(key):
-            return [], None  # a repeated request: _claim answers with what the first one ended with
-        media = _loaded(specs, self.private_dirs)
+    def _confirmed(self, name, args, specs):
+        """The files of a confirmed card, read again, and the people it showed: (media, mentions, the card taken).
+        Refused, before anything is claimed or uploaded, when no card showed them or a file is not what the card
+        showed. A card is taken once, under the lock, so two sends at the same time cannot both use one confirmation."""
+        media = _loaded(specs, self.private_dirs) if specs else []
         card = _card_key(name, args)
         with self._cards_lock:
             shown = self._cards.get(card)
@@ -1014,7 +1036,7 @@ class Connector:
                 raise RpcError("文件在确认之后变了（大小或内容和确认卡上的不一样），什么都没有发出；请重新发起，让用户再确认一次。",
                                "invalid_params")
             del self._cards[card]
-        return media, (card, shown)
+        return media, [dict(m) for m in shown[2]], (card, shown)
 
     def _give_back_card(self, taken):
         """A send that certainly did not happen (an upload failed) keeps its card, for the same request to run again."""
@@ -1071,34 +1093,12 @@ class Connector:
                 out.append({"id": next(iter(ids)), "name": name})
                 continue
             names = [n for n, ids in candidates.items() if uid in ids]
-            written = [n for n in names if _mention_spans(text, n)]
+            written = [n for n in names if _comes_out_as_at(text, uid, n)]
             found = max(written or names, key=len) if (written or names) else self._user_name(uid, chat)
             if not found:
                 raise RpcError("不知道 id %s 这个人叫什么：在 mentions 里写上 name。" % uid, "invalid_params")
             out.append({"id": uid, "name": found})
-        # The card lists each person once and every one listed gets the @: the send would drop a repeated id or a
-        # name the text has only inside code or a link, so those are refused here instead.
-        by_id, by_name = {}, {}
-        for m in out:
-            if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in m["name"]):
-                raise RpcError("@%s：名字里不能有换行或控制字符。" % _one_line(m["name"]), "invalid_params")
-            if m["id"] in by_id and by_id[m["id"]] != m["name"]:
-                raise RpcError("id %s 在 mentions 里写了两次（%s、%s），只写一次。" % (m["id"], by_id[m["id"]], m["name"]), "invalid_params")
-            if m["name"] in by_name and by_name[m["name"]] != m["id"]:
-                raise RpcError("@%s：mentions 里两个人（%s、%s）都叫这个名字，没法分清正文里的 @ 是谁。" % (m["name"], by_name[m["name"]], m["id"]),
-                               "invalid_params")
-            by_id[m["id"]], by_name[m["name"]] = m["name"], m["id"]
-        out = [{"id": uid, "name": name} for uid, name in by_id.items()]
-        try:
-            at = _at_ids(parse_markdown_rich_text(text, out)[0])
-        except ValueError as e:
-            if not str(e).startswith(_NO_AT_WRITTEN):
-                raise RpcError(str(e), "invalid_params") from e
-            at = set()
-        missing = [m["name"] for m in out if m["id"] not in at]
-        if missing:
-            raise RpcError("正文里要写上 %s（不能只在代码或链接里），才知道 @ 在哪里。" % "、".join("@" + n for n in missing), "invalid_params")
-        return out
+        return _checked_mentions(out, text)
 
     def _send_candidates(self, text, chat, peer):
         if chat:
@@ -1131,10 +1131,7 @@ class Connector:
             if self.store.claimed(key):
                 return {"text": self._claim(key)}  # a repeated request: what the first one ended with
             reply_to = self._reply_to(args, chat)
-            mentions = self._mentions_to_send(name, args, text, chat=chat)
-            if not specs:
-                return {"text": self._claim(key) or self._send(key, chat, text, reply_to, mentions)}
-            media, card = self._confirmed(name, args, specs, key)
+            media, mentions, card = self._to_send(name, args, text, specs, chat=chat)
             return {"text": self._claim(key) or self._send(key, chat, text, reply_to, mentions, media, card)}
         if name == "larkx_send_dm":
             self._need_signed_in()
@@ -1142,8 +1139,7 @@ class Connector:
             text, specs = _content(args)
             if self.store.claimed(key):
                 return {"text": self._claim(key)}
-            mentions = self._mentions_to_send(name, args, text, peer=user)
-            media, card = self._confirmed(name, args, specs, key) if specs else ([], None)
+            media, mentions, card = self._to_send(name, args, text, specs, peer=user)
             done = self._claim(key)
             if done:
                 return {"text": done}
@@ -1504,7 +1500,13 @@ class Connector:
                 self._own_chats = {}
                 self._members_cache = {}
                 self._account_gen += 1
+        self._drop_cards()
         return {}
+
+    def _drop_cards(self):
+        """Another account, or none: no card shown before may send as it."""
+        with self._cards_lock:
+            self._cards.clear()
 
 
 _UNKNOWN_SEND = "这条消息可能已经发出，没法确认，不要重发，先去飞书里看一下。"
@@ -1527,7 +1529,16 @@ def _clip(text, most=200):
 
 def _one_line(text):
     """text with line breaks and other control characters as spaces: on a card it cannot pass for a line of its own."""
-    return "".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in (text or ""))
+    return "".join(" " if _breaks_line(c) else c for c in (text or ""))
+
+
+def _breaks_line(c):
+    """A line break, control or format character (bidi overrides among them) that could make a card line read
+    otherwise. The joiners and tag characters that build emoji (👨‍💻, subdivision flags) are kept."""
+    category = unicodedata.category(c)
+    if category in ("Cc", "Zl", "Zp"):
+        return True
+    return category == "Cf" and c not in ("\u200c", "\u200d") and not "\U000e0020" <= c <= "\U000e007f"
 
 
 # The start of parse_markdown_rich_text's error when no mention is written as @name in the text.
@@ -1535,18 +1546,19 @@ _NO_AT_WRITTEN = "write @name in text"
 
 
 def _needs_lookup(mentions):
-    """True when some mention gives only its id or only its name, so the chat decides who it is."""
-    if not isinstance(mentions, list):
+    """True when mentions is a well-formed list (at most 100 entries, each an object) and some entry gives only its id
+    or only its name, so the chat decides who it is. A malformed list is left to _resolve_mentions to refuse."""
+    if not isinstance(mentions, list) or len(mentions) > 100 or not all(isinstance(m, dict) for m in mentions):
         return False
+    lookup = False
     for item in mentions:
-        if not isinstance(item, dict):
-            return False
         uid, name = item.get("id"), item.get("name")
         has_id = isinstance(uid, (str, int)) and not isinstance(uid, bool) and str(uid).strip() != ""
         has_name = isinstance(name, str) and name.strip().lstrip("@").strip() != ""
-        if has_id != has_name:
-            return True
-    return False
+        if not has_id and not has_name:
+            return False
+        lookup = lookup or has_id != has_name
+    return lookup
 
 
 def _at_ids(node):

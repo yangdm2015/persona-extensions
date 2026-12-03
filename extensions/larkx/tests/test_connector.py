@@ -652,7 +652,64 @@ class ConnectorTest(unittest.TestCase):
         args = {"user": "7001", "text": "@小明 在吗", "mentions": [{"name": "小明"}]}
         card = self.c.actions_describe({"name": "larkx_send_dm", "args": args})
         self.assertIn("会 @（对方会收到提醒）：小明（7001）", card["summary"])
+        self.assertIn("发给：小明〔私聊〕", card["summary"])  # the name just learnt, on the same card
         self.assertEqual(self.c.store.name("7001"), "小明")
+
+    def test_a_card_is_used_once_and_not_after_signing_in_again(self):
+        self._mention_group()
+        args = {"chat": "g1", "text": "@小明 看下", "mentions": [{"name": "小明"}]}
+        self.c.actions_describe({"name": "larkx_send", "args": args})
+        self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r1"})
+        with self.assertRaises(RpcError) as e:  # the same arguments again, without a new card
+            self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r2"})
+        self.assertIn("确认卡", e.exception.message)
+        self.c.actions_describe({"name": "larkx_send", "args": args})
+        self.c.logout({})
+        self.sign_in()
+        with self.assertRaises(RpcError) as e:
+            self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r3"})
+        self.assertIn("确认卡", e.exception.message)
+        self.assertEqual(len(self.backend.sent), 1)
+
+    def test_inbox_replies_check_mentions_as_sends_do(self):
+        self._mention_group()
+        both = [{"id": "7001", "name": "小明"}, {"id": "7003", "name": "阿强"}]
+        for mentions, text in ((both, "@小明 好"), (both, "@小明 `@阿强` 好"),
+                               ([{"id": "7001", "name": "小明"}, {"id": "7001", "name": "明明"}], "@小明 @明明"),
+                               ([{"id": "7001", "name": "小明\u2028x"}], "@小明\u2028x 好")):
+            with self.assertRaises(RpcError):
+                self.c.inbox_reply({"thread": "g1", "text": text, "mentions": mentions, "client_id": "k"})
+        self.assertEqual(self.backend.sent, [])
+        self.c.inbox_reply({"thread": "g1", "text": "@小明 @阿强 好", "mentions": both, "client_id": "k"})
+        self.assertEqual(self.backend.sent[-1][3], both)
+
+    def test_an_emoji_name_keeps_its_joiner_and_no_chat_id_adds_a_card_line(self):
+        self._mention_group()
+        coder = "小明\U0001f468\u200d\U0001f4bb"
+        self.backend.members["g1"].append({"id": "7006", "name": coder, "real_name": coder, "kind": "user"})
+        self.c._members_cache.clear()
+        args = {"chat": "g1", "text": "@%s 看下" % coder, "mentions": [{"name": coder}]}
+        self.assertIn("%s（7006）" % coder, self.c.actions_describe({"name": "larkx_send", "args": args})["summary"])
+        for bad in ("\u202e", "\u200e"):  # bidi controls still refused
+            args = {"chat": "g1", "text": "@小明%s 看" % bad, "mentions": [{"id": "7001", "name": "小明" + bad}]}
+            with self.assertRaises(RpcError):
+                self.c.actions_describe({"name": "larkx_send", "args": args})
+        card = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g9\n发给：测试群", "text": "好"}})
+        self.assertNotIn("\n发给：测试群", card["summary"])
+
+    def test_a_malformed_mentions_list_says_so_whatever_its_order(self):
+        self._mention_group()
+        for mentions in ([{"name": "小明"}, "bad"], ["bad", {"name": "小明"}]):
+            args = {"chat": "g1", "text": "@小明 看", "mentions": mentions}
+            with self.assertRaises(RpcError) as e:
+                self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r_bad"})
+            self.assertIn("id 或 name", e.exception.message)
+
+    def test_an_id_alone_takes_the_name_written_as_a_real_at_not_one_in_code(self):
+        self.sign_in()
+        self.backend.members["g3"] = [{"id": "7006", "name": "阿强同学", "real_name": "王强", "kind": "user"}]
+        args = {"chat": "g3", "text": "`@阿强同学` @王强 看下", "mentions": [{"id": "7006"}]}
+        self.assertIn("王强（7006）", self.c.actions_describe({"name": "larkx_send", "args": args})["summary"])
 
     def test_a_dm_mentions_the_person_messaged_by_name_or_id(self):
         self.sign_in()
