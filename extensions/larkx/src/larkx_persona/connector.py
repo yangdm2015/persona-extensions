@@ -6,6 +6,7 @@ import json
 import queue
 import threading
 import time
+import unicodedata
 from datetime import datetime, timezone
 
 from . import outbound
@@ -194,6 +195,8 @@ class Connector:
         self.private_dirs = ()
         # The files each confirmation card showed (CARD_SECONDS, CARD_MOST): {card key: (shown at, [fingerprint])}.
         self._cards = {}
+        # The people each card showed for mentions given by id or name alone: {card key: (shown at, [mention])}.
+        self._mention_cards = {}
         self._cards_lock = threading.Lock()
         self.store = store
         self.hub = hub
@@ -919,8 +922,9 @@ class Connector:
             else:
                 where = "『%s』一个人" % title if kind == "dm" else "群『%s』里的所有人" % title
             target = "%s〔%s〕" % (title, _kind_label(kind))
-            if args.get("reply_to"):
-                quoted = self._quoted(args["reply_to"])
+            reply_to = self._reply_to(args, chat)
+            if reply_to:
+                quoted = self._quoted(reply_to)
             mentions = self._resolve_mentions(args, text, chat=chat)
         elif name == "larkx_send_dm":
             user = _required(args, "user")
@@ -930,6 +934,8 @@ class Connector:
             mentions = self._resolve_mentions(args, text, peer=user)
         else:
             raise RpcError("没有这个操作：%s" % name)
+        if _needs_lookup(args.get("mentions")):
+            self._remember_mentions(name, args, mentions)
         quoted += _mention_line(mentions)
         if not specs:
             summary = "以你本人的身份发飞书消息\n发给：%s\n%s内容（全文）：\n%s" % (target, quoted, text)
@@ -953,6 +959,41 @@ class Connector:
             while len(self._cards) >= CARD_MOST:
                 del self._cards[min(self._cards, key=lambda k: self._cards[k][0])]
             self._cards[_card_key(name, args)] = (now, [outbound.fingerprint(item) for item in media])
+
+    def _remember_mentions(self, name, args, mentions):
+        """The people a card showed for mentions given by id or name alone: actions.do sends to them, not to whoever
+        the chat's members or recent messages would give by then."""
+        now = time.time()
+        with self._cards_lock:
+            for key in [k for k, (at, _) in self._mention_cards.items() if now - at > CARD_SECONDS]:
+                del self._mention_cards[key]
+            while len(self._mention_cards) >= CARD_MOST:
+                del self._mention_cards[min(self._mention_cards, key=lambda k: self._mention_cards[k][0])]
+            self._mention_cards[_card_key(name, args)] = (now, [dict(m) for m in mentions])
+
+    def _mentions_to_send(self, name, args, text, chat=None, peer=None):
+        """The mentions actions.do sends: those with both halves as given, the others as the card showed them."""
+        if not _needs_lookup(args.get("mentions")):
+            return self._resolve_mentions(args, text, chat=chat, peer=peer)
+        with self._cards_lock:
+            shown = self._mention_cards.get(_card_key(name, args))
+        if shown is None or time.time() - shown[0] > CARD_SECONDS:
+            raise RpcError("没有找到这次发送的确认卡（可能已过期或插件重启过），什么都没有发出；请重新发起，让用户在手机上再确认一次。",
+                           "invalid_params")
+        return [dict(m) for m in shown[1]]
+
+    def _reply_to(self, args, chat):
+        """reply_to, checked: a message id, of this chat when it is a message seen here."""
+        reply_to = args.get("reply_to")
+        if reply_to is None or reply_to == "":
+            return None
+        if not isinstance(reply_to, str) or not reply_to.strip():
+            raise RpcError("reply_to 要是一条消息的 id（larkx_messages 里的 id）", "invalid_params")
+        reply_to = reply_to.strip()
+        m = self.store.message(reply_to)
+        if m is not None and m.get("chat") != chat:
+            raise RpcError("reply_to 的这条消息不在这个会话里：回复要发在它所在的会话。", "invalid_params")
+        return reply_to
 
     def _confirmed(self, name, args, specs, key):
         """The files of a confirmed card, read again: (media, the card taken). Refused, before anything is claimed or
@@ -984,7 +1025,7 @@ class Connector:
         m = self.store.message(reply_to)
         if m is None:
             return "回复：话题里的一条消息（这里没有它的内容）\n"
-        line = "回复：%s 的消息「%s」" % (m["sender_name"] or "系统", _clip(m["text"]))
+        line = "回复：%s 的消息「%s」" % (_one_line(m["sender_name"]) or "系统", _clip(m["text"]))
         root_id = m.get("root") or ""
         if not root_id or root_id in ("0", m["id"]):
             return line + "（发在这条消息的话题里）\n"
@@ -992,7 +1033,7 @@ class Connector:
         root = self.store.message(root_id)
         if root is None:
             return line + "（发在它所在的话题里）\n"
-        return line + "（发在 %s 的「%s」这个话题里）\n" % (root["sender_name"] or "系统", _clip(root["text"], 80))
+        return line + "（发在 %s 的「%s」这个话题里）\n" % (_one_line(root["sender_name"]) or "系统", _clip(root["text"], 80))
 
     def _resolve_mentions(self, args, text, chat=None, peer=None):
         """mentions with both halves, for the card and the send alike. A name alone is the one person of that name in
@@ -1033,13 +1074,28 @@ class Connector:
             if not found:
                 raise RpcError("不知道 id %s 这个人叫什么：在 mentions 里写上 name。" % uid, "invalid_params")
             out.append({"id": uid, "name": found})
+        # The card lists each person once and every one listed gets the @: the send would drop a repeated id or a
+        # name the text has only inside code or a link, so those are refused here instead.
+        by_id, by_name = {}, {}
+        for m in out:
+            if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in m["name"]):
+                raise RpcError("@%s：名字里不能有换行或控制字符。" % _one_line(m["name"]), "invalid_params")
+            if m["id"] in by_id and by_id[m["id"]] != m["name"]:
+                raise RpcError("id %s 在 mentions 里写了两次（%s、%s），只写一次。" % (m["id"], by_id[m["id"]], m["name"]), "invalid_params")
+            if m["name"] in by_name and by_name[m["name"]] != m["id"]:
+                raise RpcError("@%s：mentions 里两个人（%s、%s）都叫这个名字，没法分清正文里的 @ 是谁。" % (m["name"], by_name[m["name"]], m["id"]),
+                               "invalid_params")
+            by_id[m["id"]], by_name[m["name"]] = m["name"], m["id"]
+        out = [{"id": uid, "name": name} for uid, name in by_id.items()]
         try:
-            parse_markdown_rich_text(text, out)
+            at = _at_ids(parse_markdown_rich_text(text, out)[0])
         except ValueError as e:
-            missing = [m["name"] for m in out if not _mention_spans(text, m["name"])]
-            if missing:
-                raise RpcError("正文里要写上 %s，才知道 @ 在哪里。" % "、".join("@" + n for n in missing), "invalid_params") from e
-            raise RpcError(str(e), "invalid_params") from e
+            if not str(e).startswith(_NO_AT_WRITTEN):
+                raise RpcError(str(e), "invalid_params") from e
+            at = set()
+        missing = [m["name"] for m in out if m["id"] not in at]
+        if missing:
+            raise RpcError("正文里要写上 %s（不能只在代码或链接里），才知道 @ 在哪里。" % "、".join("@" + n for n in missing), "invalid_params")
         return out
 
     def _send_candidates(self, text, chat, peer):
@@ -1049,13 +1105,17 @@ class Connector:
         return {name: {peer}} if name else {}
 
     def _user_name(self, uid, chat):
+        """A person's name: the one known here, else Feishu's (kept for next time), else None."""
         known = self.store.name(uid)
-        if known or not chat:
+        if known:
             return known
         try:
-            return self.backend.user_name(uid, chat)
+            found = (self.backend.user_name(uid, chat) or "").strip()
         except Exception:
             return None
+        if found and str(uid).isdigit():
+            self.store.set_name(uid, found)
+        return found or None
 
     def actions_do(self, p):
         name, args = p.get("name"), p.get("args") or {}
@@ -1065,17 +1125,22 @@ class Connector:
         if name == "larkx_send":
             chat = _required(args, "chat")
             text, specs = _content(args)
-            mentions = self._resolve_mentions(args, text, chat=chat)
-            if not specs:
-                return {"text": self._send_once(key, chat, text, args.get("reply_to"), mentions)}
             self._need_signed_in()
+            if self.store.claimed(key):
+                return {"text": self._claim(key)}  # a repeated request: what the first one ended with
+            reply_to = self._reply_to(args, chat)
+            mentions = self._mentions_to_send(name, args, text, chat=chat)
+            if not specs:
+                return {"text": self._claim(key) or self._send(key, chat, text, reply_to, mentions)}
             media, card = self._confirmed(name, args, specs, key)
-            return {"text": self._claim(key) or self._send(key, chat, text, args.get("reply_to"), mentions, media, card)}
+            return {"text": self._claim(key) or self._send(key, chat, text, reply_to, mentions, media, card)}
         if name == "larkx_send_dm":
             self._need_signed_in()
             user = _required(args, "user")
             text, specs = _content(args)
-            mentions = self._resolve_mentions(args, text, peer=user)
+            if self.store.claimed(key):
+                return {"text": self._claim(key)}
+            mentions = self._mentions_to_send(name, args, text, peer=user)
             media, card = self._confirmed(name, args, specs, key) if specs else ([], None)
             done = self._claim(key)
             if done:
@@ -1100,7 +1165,8 @@ class Connector:
         root = None
         if reply_to:
             quoted = self.store.message(reply_to) or {}
-            root = quoted.get("root") or reply_to
+            root = quoted.get("root")
+            root = reply_to if not root or root == "0" else root  # "0": no topic, as _quoted reads it
         # Every file is uploaded before anything is sent: an upload that fails leaves the chat as it was, and the key
         # is given back so the same request may run again. An upload alone is seen by nobody.
         uploaded = []
@@ -1453,8 +1519,41 @@ def _title(chat):
 
 
 def _clip(text, most=200):
-    text = (text or "[消息]").replace("\n", " ")
+    text = _one_line(text or "[消息]")
     return text[:most] + "…" if len(text) > most else text
+
+
+def _one_line(text):
+    """text with line breaks and other control characters as spaces: on a card it cannot pass for a line of its own."""
+    return "".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in (text or ""))
+
+
+# The start of parse_markdown_rich_text's error when no mention is written as @name in the text.
+_NO_AT_WRITTEN = "write @name in text"
+
+
+def _needs_lookup(mentions):
+    """True when some mention gives only its id or only its name, so the chat decides who it is."""
+    if not isinstance(mentions, list):
+        return False
+    for item in mentions:
+        if not isinstance(item, dict):
+            return False
+        uid, name = item.get("id"), item.get("name")
+        has_id = isinstance(uid, (str, int)) and not isinstance(uid, bool) and str(uid).strip() != ""
+        has_name = isinstance(name, str) and name.strip().lstrip("@").strip() != ""
+        if has_id != has_name:
+            return True
+    return False
+
+
+def _at_ids(node):
+    """The ids of the @ elements in a parsed rich-text tree."""
+    if isinstance(node, tuple) and len(node) == 2 and node[0] == "at" and isinstance(node[1], dict):
+        return {str(node[1].get("id"))}
+    if isinstance(node, (list, tuple)):
+        return set().union(*(_at_ids(child) for child in node)) if node else set()
+    return set()
 
 
 def _content(args):

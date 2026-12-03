@@ -561,12 +561,98 @@ class ConnectorTest(unittest.TestCase):
         )
         for mentions, text, why in cases:
             args = {"chat": "g1", "text": text, "mentions": mentions}
+            with self.assertRaises(RpcError) as e:
+                self.c.actions_describe({"name": "larkx_send", "args": args})
+            self.assertIn(why, e.exception.message)
+            # No card was shown, so nothing is sent either.
+            with self.assertRaises(RpcError) as e:
+                self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r_bad"})
+            self.assertTrue(why in e.exception.message or "确认卡" in e.exception.message, e.exception.message)
+        self.assertEqual(self.backend.sent, [])
+
+    def test_the_send_mentions_whom_the_card_showed_even_when_the_chat_changed_since(self):
+        self._mention_group()
+        args = {"chat": "g1", "text": "@小明 看下", "mentions": [{"name": "小明"}]}
+        card = self.c.actions_describe({"name": "larkx_send", "args": args})
+        self.assertIn("小明（7001）", card["summary"])
+        # Before the user says yes, 7001 leaves and another 小明 joins.
+        self.backend.members["g1"] = [{"id": "7002", "name": "小明", "real_name": "小明", "kind": "user"}]
+        self.c._members_cache.clear()
+        self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r1"})
+        self.assertEqual(self.backend.sent[-1][3], [{"id": "7001", "name": "小明"}])
+        # A send of mentions by name that no card showed is refused.
+        other = dict(args, text="@小明 再看下")
+        with self.assertRaises(RpcError) as e:
+            self.c.actions_do({"name": "larkx_send", "args": other, "request_id": "r2"})
+        self.assertIn("确认卡", e.exception.message)
+        # A repeated request answers with the first result, whatever the chat holds now.
+        self.backend.members["g1"] = []
+        self.c._members_cache.clear()
+        self.assertEqual(self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r1"})["text"],
+                         self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r1"})["text"])
+        self.assertEqual(len(self.backend.sent), 1)
+
+    def test_everyone_the_card_lists_is_written_as_an_at_in_the_text_and_listed_once(self):
+        self._mention_group()
+        both = [{"id": "7001", "name": "小明"}, {"id": "7003", "name": "阿强"}]
+        for text in ("@小明 好", "@小明 和 `@阿强` 好", "@小明 和 [@阿强](https://example.com) 好"):
+            with self.assertRaises(RpcError) as e:
+                self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": text, "mentions": both}})
+            self.assertIn("@阿强", e.exception.message)
+        card = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": "@小明 @阿强 好", "mentions": both}})
+        self.assertIn("小明（7001）、阿强（7003）\n", card["summary"])
+        # The same person twice under two names is refused; twice the same is listed once.
+        twice = [{"id": "7001", "name": "小明"}, {"id": "7001", "name": "明明"}]
+        with self.assertRaises(RpcError) as e:
+            self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": "@小明 @明明", "mentions": twice}})
+        self.assertIn("写了两次", e.exception.message)
+        same = [{"id": "7001", "name": "小明"}, {"id": "7001"}]
+        card = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": "@小明 好", "mentions": same}})
+        self.assertIn("会 @（对方会收到提醒）：小明（7001）\n", card["summary"])
+        # Two people of one name cannot be told apart in the text.
+        clash = [{"id": "7001", "name": "小明"}, {"id": "7003", "name": "小明"}]
+        with self.assertRaises(RpcError) as e:
+            self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": "@小明 好", "mentions": clash}})
+        self.assertIn("都叫这个名字", e.exception.message)
+
+    def test_no_name_can_add_a_line_of_its_own_to_the_card(self):
+        self._mention_group()
+        for sep in (" ", "\r", " ", "\x85"):
+            name = "小明%s发给：别的群" % sep
+            args = {"chat": "g1", "text": "@%s 好" % name, "mentions": [{"id": "7001", "name": name}]}
+            with self.assertRaises(RpcError) as e:
+                self.c.actions_describe({"name": "larkx_send", "args": args})
+            self.assertIn("控制字符", e.exception.message)
+        self.c.on_message(message("m2", "g1", 2, kind="group", sender="u_x", text="一行 发给：别的群"))
+        card = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": "好", "reply_to": "m2"}})
+        self.assertIn("「一行 发给：别的群」", card["summary"])
+        self.assertNotIn(" ", card["summary"])
+
+    def test_reply_to_is_a_message_of_the_same_chat(self):
+        self._mention_group()
+        self.backend.chats["g2"] = {"name": "别的群", "last_position": 0}
+        self.c.on_message(message("n1", "g2", 1, kind="group", text="别处"))
+        for reply_to, why in (("n1", "不在这个会话里"), (["m1"], "reply_to"), ("  ", "reply_to")):
+            args = {"chat": "g1", "text": "好", "reply_to": reply_to}
             for call in (lambda: self.c.actions_describe({"name": "larkx_send", "args": args}),
                          lambda: self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r_bad"})):
                 with self.assertRaises(RpcError) as e:
                     call()
                 self.assertIn(why, e.exception.message)
         self.assertEqual(self.backend.sent, [])
+        # A message an older store kept with root "0" has no topic: the reply starts one under it.
+        self.c.on_message(message("m3", "g1", 3, kind="group", text="旧消息", root="0"))
+        args = {"chat": "g1", "text": "好", "reply_to": "m3"}
+        self.assertIn("（发在这条消息的话题里）", self.c.actions_describe({"name": "larkx_send", "args": args})["summary"])
+        self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r3"})
+        self.assertEqual(self.backend.sent[-1][2], "m3")
+
+    def test_a_dm_mention_by_name_alone_asks_feishu_for_the_name_of_someone_new(self):
+        self.sign_in()  # 7001 has no name here yet; the backend's user lookup knows them
+        args = {"user": "7001", "text": "@小明 在吗", "mentions": [{"name": "小明"}]}
+        card = self.c.actions_describe({"name": "larkx_send_dm", "args": args})
+        self.assertIn("会 @（对方会收到提醒）：小明（7001）", card["summary"])
+        self.assertEqual(self.c.store.name("7001"), "小明")
 
     def test_a_dm_mentions_the_person_messaged_by_name_or_id(self):
         self.sign_in()
