@@ -793,10 +793,33 @@ class Connector:
             name = self.backend.chat_info(m["chat"]).get("name")
         except Exception:
             name = ""
-        # A direct chat seen only through the user's own messages (the chat with oneself among them) keeps no name: a
+        if not name and chat["kind"] == "dm":
+            name = self._dm_peer_name(m["chat"])
+        # A direct chat whose other person cannot be found (the chat with oneself, or the lookup failed) keeps no name: a
         # placeholder would stay for good, and a confirmation must not name a recipient it does not know.
         if name or chat["kind"] != "dm":
             self.store.name_chat(m["chat"], name or "飞书群")
+
+    def _dm_peer_name(self, chat):
+        """The other person of a direct chat, from its members: a Feishu direct chat has no name of its own, and one where
+        only the user has spoken gives no sender to name it after. Exactly one member besides the user, or nothing."""
+        if not self._account_id:
+            return ""
+        others = [m for m in self._chat_members_cached(chat) if m.get("id") and m["id"] != self._account_id]
+        if len(others) != 1:
+            return ""
+        peer = others[0]["id"]
+        known = self.store.name(peer)
+        if known:
+            return known
+        try:
+            found = self.backend.user_name(peer, chat)
+        except Exception:
+            found = None
+        found = found or others[0].get("real_name") or others[0].get("name") or ""
+        if found:
+            self.store.set_name(peer, found)
+        return found
 
     def _announce(self):
         """Tells the hub something moved, at most every CHANGED_SECONDS."""

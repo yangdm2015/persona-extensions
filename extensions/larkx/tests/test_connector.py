@@ -897,6 +897,39 @@ class ConnectorTest(unittest.TestCase):
         self.assertIn("发给：小明〔私聊〕", out["summary"])
         self.assertEqual(out["action"]["visible"], "『小明』一个人")
 
+    def test_a_dm_where_only_i_spoke_is_named_after_its_other_member(self):
+        # A Feishu direct chat has no name, and with no message from the other person there is no sender to name it after.
+        self.sign_in()
+        self.backend.members["c8"] = [{"id": ME, "name": "我的账号"}, {"id": "u_a", "name": "成员名", "real_name": "成员名"}]
+        self.c.on_message(message("m1", "c8", 1, sender=ME, text="在吗"))
+        self.assertEqual(self.c.store.chat("c8")["name"], "小明")  # the user lookup's name wins over the member list's
+        out = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "c8", "text": "好"}})
+        self.assertIn("发给：小明〔私聊〕", out["summary"])
+        self.assertEqual(out["action"]["visible"], "『小明』一个人")
+        self.assertNotIn(DM_UNKNOWN, self.c.tools_call({"name": "larkx_chats", "args": {}})["text"])
+
+    def test_a_dm_member_without_a_user_lookup_keeps_the_member_lists_name(self):
+        self.sign_in()
+        self.backend.members["c7"] = [{"id": ME, "name": "我的账号"}, {"id": "u_z", "name": "成员名", "real_name": "成员名"}]
+        self.c.on_message(message("m1", "c7", 1, sender=ME, text="在吗"))
+        self.assertEqual(self.c.store.chat("c7")["name"], "成员名")
+
+    def test_a_dm_whose_members_cannot_be_told_apart_stays_unnamed(self):
+        self.sign_in()
+        me = {"id": ME, "name": "我的账号"}
+        self.backend.members["c6"] = [me]  # the chat with oneself
+        self.backend.members["c5"] = [me, {"id": "u_a", "name": "甲"}, {"id": "u_b", "name": "乙"}]  # not one other person
+        for chat in ("c6", "c5"):
+            self.c.on_message(message("m_" + chat, chat, 1, sender=ME, text="备忘"))
+            self.assertEqual(self.c.store.chat(chat)["name"], "", chat)
+        with mock.patch.object(self.backend, "chat_members", side_effect=RuntimeError("unreachable")):
+            self.c.on_message(message("m_c4", "c4", 1, sender=ME, text="备忘"))
+        self.assertEqual(self.c.store.chat("c4")["name"], "")
+        self.backend.members["c3"] = [{"id": "u_a", "name": "甲"}]
+        self.c._account_id = ""  # who the user is is unknown
+        self.c.on_message(message("m_c3", "c3", 1, sender=ME, text="备忘"))
+        self.assertEqual(self.c.store.chat("c3")["name"], "")
+
     def test_a_placeholder_name_from_0_1_is_cleared(self):
         path = os.path.join(self.dir.name, "old.db")
         store = Store(path)
