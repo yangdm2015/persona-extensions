@@ -76,15 +76,20 @@ CARD_SECONDS = 86400
 CARD_MOST = 64
 SIGNED_OUT_ERROR = "还没登录飞书"
 SIGN_IN_GUIDE = ["在连接器设置里打开「飞书（LarkAgentX）」，用飞书 App 扫码登录。"]
+MENTIONS_SCHEMA = {
+    "type": "array", "maxItems": 100,
+    "description": "People or bots to really @ (they get notified); a plain @name without an entry here is ordinary text. "
+                   "Give id, name or both: a name alone must be exactly one member of the chat, an id alone takes the name "
+                   "the person goes by there. Write @name in text for each.",
+    "items": {"type": "object", "additionalProperties": False,
+              "properties": {"id": {"type": "string", "description": "The person or bot numeric id from larkx_members or larkx_search."},
+                             "name": {"type": "string", "description": "The exact display name from larkx_members or larkx_search, without @."}}}}
 SEND_SCHEMA = {
     "type": "object",
     "properties": {
         "chat": {"type": "string", "description": "The chat's id, from larkx_chats or an inbox item."},
         "text": {"type": "string", "description": "The message, plain text or Markdown. Write @name exactly as in mentions. May be left out when image or file is given."},
-        "mentions": {"type": "array", "maxItems": 100, "description": "People or bots to really @; a plain @name without an entry here is ordinary text.",
-                     "items": {"type": "object", "additionalProperties": False, "required": ["id", "name"],
-                               "properties": {"id": {"type": "string", "description": "The person or bot numeric id from larkx_members or larkx_search."},
-                                              "name": {"type": "string", "description": "The exact display name from larkx_members or larkx_search."}}}},
+        "mentions": MENTIONS_SCHEMA,
         "reply_to": {"type": "string", "description": "A message's id (from larkx_messages), to answer in its topic; the picture and file go into the topic too."},
         "image": {"type": "string", "description": "Absolute path of a local picture on the hub's machine (PNG, JPEG, GIF, WebP or BMP, at most 10 MB), sent as its own Feishu image message after the text."},
         "file": {"type": "string", "description": "Absolute path of a local file on the hub's machine (at most 30 MB), sent as its own Feishu file message after the text and the picture."},
@@ -95,7 +100,8 @@ SEND_DM_SCHEMA = {
     "type": "object",
     "properties": {
         "user": {"type": "string", "description": "The person's id, from larkx_search."},
-        "text": {"type": "string", "description": "The message, plain text or Markdown. May be left out when image or file is given."},
+        "text": {"type": "string", "description": "The message, plain text or Markdown. Write @name exactly as in mentions. May be left out when image or file is given."},
+        "mentions": MENTIONS_SCHEMA,
         "image": {"type": "string", "description": "Absolute path of a local picture on the hub's machine (PNG, JPEG, GIF, WebP or BMP, at most 10 MB), sent as its own Feishu image message after the text."},
         "file": {"type": "string", "description": "Absolute path of a local file on the hub's machine (at most 30 MB), sent as its own Feishu file message after the text and the picture."},
     },
@@ -103,9 +109,9 @@ SEND_DM_SCHEMA = {
 }
 ACTIONS = [
     {"name": "larkx_send", "input_schema": SEND_SCHEMA,
-     "description": "Send a Feishu message to a chat as the user themself, not a bot. To really @ a person or bot, pass their id and exact name from larkx_members or larkx_search in mentions and write @name in text; @name alone is ordinary text. image and file send a local picture or file (absolute path) as messages of their own after the text. The user confirms the full text and each file's name, type and size on the phone first; nothing is uploaded before that."},
+     "description": "Send a Feishu message to a chat as the user themself, not a bot. To really @ a person or bot, put them in mentions (id and/or exact name from larkx_members or larkx_search) and write @name in text; @name alone is ordinary text. reply_to (a message id from larkx_messages) sends into that message's topic. image and file send a local picture or file (absolute path) as messages of their own after the text. The user confirms the full text and each file's name, type and size on the phone first; nothing is uploaded before that."},
     {"name": "larkx_send_dm", "input_schema": SEND_DM_SCHEMA,
-     "description": "Send a Feishu direct message to a person as the user themself, not a bot. image and file send a local picture or file (absolute path) as messages of their own after the text. The user confirms the full text and each file's name, type and size on the phone first; nothing is uploaded before that."},
+     "description": "Send a Feishu direct message to a person as the user themself, not a bot. mentions works as in larkx_send. image and file send a local picture or file (absolute path) as messages of their own after the text. The user confirms the full text and each file's name, type and size on the phone first; nothing is uploaded before that."},
 ]
 TOOLS = [
     {"name": "larkx_status", "description": "Say whether the user's Feishu account is signed in and its messages are being received.",
@@ -135,6 +141,13 @@ def _mentions(args, text):
     except ValueError as e:
         raise RpcError(str(e), "invalid_params") from e
     return args.get("mentions") or []
+
+
+def _mention_line(mentions):
+    """The confirmation's line naming who gets @-ed: they are notified, so the user sees it before saying yes."""
+    if not mentions:
+        return ""
+    return "会 @（对方会收到提醒）：%s\n" % "、".join("%s（%s）" % (m["name"], m["id"]) for m in mentions)
 
 
 def rfc3339(at):
@@ -665,12 +678,11 @@ class Connector:
     def channel_typing(self, _):
         return {}
 
-    def _context_mentions(self, request, text):
-        """Known participants' real ids (chat members/bots plus recent senders and mentions), for names the assistant
-        wrote. Unrecognized or ambiguous @words stay plain text without dropping valid mentions."""
-        if "@" not in text:
-            return []
-        recent = self.store.messages(request["chat"], 0, MENTION_CONTEXT_MESSAGES)
+    def _mention_candidates(self, chat, text):
+        """The people a name in chat can mean: {name: {numeric id, ...}} from the group's members and bots (their
+        group nickname and real name), recent senders and the people recent messages mentioned. A name with more than
+        one id is ambiguous."""
+        recent = self.store.messages(chat, 0, MENTION_CONTEXT_MESSAGES)
         candidates = {}  # name -> set of numeric user ids
 
         def add_candidate(uid, raw_name):
@@ -679,9 +691,9 @@ class Connector:
             if uid.isdigit() and int(uid) > 0 and name and "@" not in name and "\n" not in name:
                 candidates.setdefault(name, set()).add(uid)
 
-        chat_row = self.store.chat(request["chat"]) or {}
+        chat_row = self.store.chat(chat) or {}
         if (chat_row.get("kind") or "group") == "group":
-            for item in self._chat_members_cached(request["chat"], limit=200):
+            for item in self._chat_members_cached(chat, limit=200):
                 add_candidate(item.get("id"), item.get("name"))
                 if item.get("real_name") and item.get("real_name") != item.get("name"):
                     add_candidate(item.get("id"), item.get("real_name"))
@@ -692,7 +704,7 @@ class Connector:
             if sender.isdigit() and int(sender) > 0:
                 if sname and sname not in ("我", UNKNOWN_SENDER) and "@" + sname in text and not self.store.name(sender):
                     try:
-                        found = self.backend.user_name(sender, request["chat"])
+                        found = self.backend.user_name(sender, chat)
                     except Exception:
                         found = None
                     if found:
@@ -707,6 +719,14 @@ class Connector:
                 add_candidate(uid, label)
                 if uid.isdigit() and label and not self.store.name(uid):
                     self.store.set_name(uid, label)
+        return candidates
+
+    def _context_mentions(self, request, text):
+        """Known participants' real ids (chat members/bots plus recent senders and mentions), for names the assistant
+        wrote. Unrecognized or ambiguous @words stay plain text without dropping valid mentions."""
+        if "@" not in text:
+            return []
+        candidates = self._mention_candidates(request["chat"], text)
 
         by_uid = {}
         matched_claimed = []
@@ -878,13 +898,16 @@ class Connector:
             target = "%s〔%s〕" % (title, _kind_label(kind))
             if args.get("reply_to"):
                 quoted = self._quoted(args["reply_to"])
+            mentions = self._resolve_mentions(args, text, chat=chat)
         elif name == "larkx_send_dm":
             user = _required(args, "user")
             title = self.store.name(user) or user
             where = "『%s』一个人" % title
             target = "%s〔私聊〕" % title
+            mentions = self._resolve_mentions(args, text, peer=user)
         else:
             raise RpcError("没有这个操作：%s" % name)
+        quoted += _mention_line(mentions)
         if not specs:
             summary = "以你本人的身份发飞书消息\n发给：%s\n%s内容（全文）：\n%s" % (target, quoted, text)
             return {"action": {"name": name, "visible": where}, "summary": summary}
@@ -938,10 +961,78 @@ class Connector:
         m = self.store.message(reply_to)
         if m is None:
             return "回复：话题里的一条消息（这里没有它的内容）\n"
-        text = (m["text"] or "[消息]").replace("\n", " ")
-        if len(text) > 200:
-            text = text[:200] + "…"
-        return "回复：%s 的消息「%s」（发在这条消息的话题里）\n" % (m["sender_name"] or "系统", text)
+        line = "回复：%s 的消息「%s」" % (m["sender_name"] or "系统", _clip(m["text"]))
+        root_id = m.get("root") or ""
+        if not root_id or root_id in ("0", m["id"]):
+            return line + "（发在这条消息的话题里）\n"
+        # A reply inside a topic: the send goes into the topic, under its first message, so the card names that one.
+        root = self.store.message(root_id)
+        if root is None:
+            return line + "（发在它所在的话题里）\n"
+        return line + "（发在 %s 的「%s」这个话题里）\n" % (root["sender_name"] or "系统", _clip(root["text"], 80))
+
+    def _resolve_mentions(self, args, text, chat=None, peer=None):
+        """mentions with both halves, for the card and the send alike. A name alone is the one person of that name in
+        the chat (its members, recent senders and mentions; for larkx_send_dm, the person messaged); an id alone takes
+        the name that person goes by there. Refused, before any card, when a name means nobody or several people, or
+        @name is not in the text."""
+        given = args.get("mentions")
+        if not given:
+            return []
+        if not isinstance(given, list) or len(given) > 100:
+            raise RpcError("mentions 要是一个列表，最多 100 人", "invalid_params")
+        candidates = None
+        out = []
+        for item in given:
+            if not isinstance(item, dict):
+                raise RpcError("mentions 里每一项要有 id 或 name", "invalid_params")
+            uid = item.get("id")
+            uid = str(uid).strip() if isinstance(uid, (str, int)) and not isinstance(uid, bool) else ""
+            name = item.get("name") if isinstance(item.get("name"), str) else ""
+            name = name.strip().lstrip("@").strip()
+            if not uid and not name:
+                raise RpcError("mentions 里每一项要有 id 或 name", "invalid_params")
+            if uid and name:
+                out.append({"id": uid, "name": name})
+                continue
+            if candidates is None:
+                candidates = self._send_candidates(text, chat, peer)
+            if name:
+                ids = candidates.get(name) or set()
+                if len(ids) != 1:
+                    why = "这个会话里不止一个人叫这个名字" if ids else "在这个会话里找不到这个人"
+                    raise RpcError("@%s：%s。先用 larkx_members 或 larkx_search 查到 id，再写进 mentions。" % (name, why), "invalid_params")
+                out.append({"id": next(iter(ids)), "name": name})
+                continue
+            names = [n for n, ids in candidates.items() if uid in ids]
+            written = [n for n in names if _mention_spans(text, n)]
+            found = max(written or names, key=len) if (written or names) else self._user_name(uid, chat)
+            if not found:
+                raise RpcError("不知道 id %s 这个人叫什么：在 mentions 里写上 name。" % uid, "invalid_params")
+            out.append({"id": uid, "name": found})
+        try:
+            parse_markdown_rich_text(text, out)
+        except ValueError as e:
+            missing = [m["name"] for m in out if not _mention_spans(text, m["name"])]
+            if missing:
+                raise RpcError("正文里要写上 %s，才知道 @ 在哪里。" % "、".join("@" + n for n in missing), "invalid_params") from e
+            raise RpcError(str(e), "invalid_params") from e
+        return out
+
+    def _send_candidates(self, text, chat, peer):
+        if chat:
+            return self._mention_candidates(chat, text)
+        name = self._user_name(peer, None)
+        return {name: {peer}} if name else {}
+
+    def _user_name(self, uid, chat):
+        known = self.store.name(uid)
+        if known or not chat:
+            return known
+        try:
+            return self.backend.user_name(uid, chat)
+        except Exception:
+            return None
 
     def actions_do(self, p):
         name, args = p.get("name"), p.get("args") or {}
@@ -951,7 +1042,7 @@ class Connector:
         if name == "larkx_send":
             chat = _required(args, "chat")
             text, specs = _content(args)
-            mentions = _mentions(args, text)
+            mentions = self._resolve_mentions(args, text, chat=chat)
             if not specs:
                 return {"text": self._send_once(key, chat, text, args.get("reply_to"), mentions)}
             self._need_signed_in()
@@ -961,11 +1052,12 @@ class Connector:
             self._need_signed_in()
             user = _required(args, "user")
             text, specs = _content(args)
+            mentions = self._resolve_mentions(args, text, peer=user)
             media, card = self._confirmed(name, args, specs, key) if specs else ([], None)
             done = self._claim(key)
             if done:
                 return {"text": done}
-            return {"text": self._send(key, self.backend.create_chat(user), text, None, (), media, card)}
+            return {"text": self._send(key, self.backend.create_chat(user), text, None, mentions, media, card)}
         raise RpcError("没有这个操作：%s" % name)
 
     def _send_once(self, key, chat, text, reply_to, mentions=()):
@@ -1336,6 +1428,11 @@ def _title(chat):
     if chat.get("name"):
         return chat["name"]
     return DM_UNKNOWN if chat.get("kind") == "dm" else "飞书会话"
+
+
+def _clip(text, most=200):
+    text = (text or "[消息]").replace("\n", " ")
+    return text[:most] + "…" if len(text) > most else text
 
 
 def _content(args):

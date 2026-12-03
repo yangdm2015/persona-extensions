@@ -485,6 +485,93 @@ class ConnectorTest(unittest.TestCase):
                 self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r1"})
         self.assertEqual(self.backend.sent, [])
 
+    def _mention_group(self):
+        self.sign_in()
+        self.backend.chats["g1"] = {"name": "项目群", "last_position": 0}
+        self.backend.members["g1"] = [
+            {"id": "7001", "name": "小明", "real_name": "小明", "kind": "user"},
+            {"id": "7003", "name": "阿强", "real_name": "王强", "kind": "user"},
+            {"id": "7004", "name": "同名", "real_name": "同名", "kind": "user"},
+            {"id": "7005", "name": "同名", "real_name": "同名", "kind": "user"},
+        ]
+        self.c.on_message(message("m1", "g1", 1, kind="group", text="周五开会吗"))
+
+    def test_the_card_says_who_gets_mentioned_and_the_send_mentions_the_same(self):
+        self._mention_group()
+        args = {"chat": "g1", "text": "@小明 三点可以", "mentions": [{"id": "7001", "name": "小明"}], "reply_to": "m1"}
+        card = self.c.actions_describe({"name": "larkx_send", "args": args})
+        self.assertIn("会 @（对方会收到提醒）：小明（7001）\n", card["summary"])
+        self.assertIn("（发在这条消息的话题里）", card["summary"])
+        self.assertTrue(card["summary"].endswith("内容（全文）：\n@小明 三点可以"))
+        self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r1"})
+        self.assertEqual(self.backend.sent, [("g1", "@小明 三点可以", "m1", [{"id": "7001", "name": "小明"}])])
+        # Without mentions the card has no such line.
+        card = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": "@小明 好"}})
+        self.assertNotIn("会 @", card["summary"])
+
+    def test_a_mention_by_name_alone_takes_the_one_member_of_that_name(self):
+        self._mention_group()
+        for given, expected in (({"name": "小明"}, {"id": "7001", "name": "小明"}),
+                                ({"name": "@小明"}, {"id": "7001", "name": "小明"}),
+                                ({"name": "王强"}, {"id": "7003", "name": "王强"})):
+            text = "@%s 看下" % expected["name"]
+            args = {"chat": "g1", "text": text, "mentions": [given]}
+            card = self.c.actions_describe({"name": "larkx_send", "args": args})
+            self.assertIn("会 @（对方会收到提醒）：%s（%s）" % (expected["name"], expected["id"]), card["summary"])
+            self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r_" + given["name"]})
+            self.assertEqual(self.backend.sent[-1], ("g1", text, None, [expected]))
+
+    def test_a_mention_by_id_alone_takes_the_name_written_in_the_text(self):
+        self._mention_group()
+        for text, name in (("@阿强 看下", "阿强"), ("@王强 看下", "王强")):
+            args = {"chat": "g1", "text": text, "mentions": [{"id": "7003"}]}
+            card = self.c.actions_describe({"name": "larkx_send", "args": args})
+            self.assertIn("会 @（对方会收到提醒）：%s（7003）" % name, card["summary"])
+            self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r_" + name})
+            self.assertEqual(self.backend.sent[-1], ("g1", text, None, [{"id": "7003", "name": name}]))
+
+    def test_a_mention_nobody_or_several_people_answer_to_is_refused_before_the_card(self):
+        self._mention_group()
+        cases = (
+            ([{"name": "同名"}], "@同名 看下", "不止一个人"),
+            ([{"name": "路人"}], "@路人 看下", "找不到这个人"),
+            ([{"id": "7001"}], "看下", "@小明"),  # resolved, but not written in the text
+            ([{}], "看下", "id 或 name"),
+            ([{"id": "9999"}], "@谁 看下", "不知道 id 9999"),
+        )
+        for mentions, text, why in cases:
+            args = {"chat": "g1", "text": text, "mentions": mentions}
+            for call in (lambda: self.c.actions_describe({"name": "larkx_send", "args": args}),
+                         lambda: self.c.actions_do({"name": "larkx_send", "args": args, "request_id": "r_bad"})):
+                with self.assertRaises(RpcError) as e:
+                    call()
+                self.assertIn(why, e.exception.message)
+        self.assertEqual(self.backend.sent, [])
+
+    def test_a_dm_mentions_the_person_messaged_by_name_or_id(self):
+        self.sign_in()
+        self.c.store.set_name("7001", "小明")
+        for given in ({"name": "小明"}, {"id": "7001"}):
+            args = {"user": "7001", "text": "@小明 在吗", "mentions": [given]}
+            card = self.c.actions_describe({"name": "larkx_send_dm", "args": args})
+            self.assertIn("会 @（对方会收到提醒）：小明（7001）", card["summary"])
+            self.c.actions_do({"name": "larkx_send_dm", "args": args, "request_id": "r_dm_%s" % sorted(given)[0]})
+            self.assertEqual(self.backend.sent[-1], ("c_7001", "@小明 在吗", None, [{"id": "7001", "name": "小明"}]))
+        with self.assertRaises(RpcError):
+            self.c.actions_describe({"name": "larkx_send_dm", "args": {"user": "7001", "text": "@路人 在吗", "mentions": [{"name": "路人"}]}})
+
+    def test_the_card_names_the_topic_a_reply_inside_it_goes_to(self):
+        self._mention_group()
+        self.c.on_message(message("m2", "g1", 2, kind="group", text="三点可以", root="m1", parent="m1"))
+        card = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": "好", "reply_to": "m2"}})
+        self.assertIn("回复：小明 的消息「三点可以」（发在 小明 的「周五开会吗」这个话题里）", card["summary"])
+        self.c.actions_do({"name": "larkx_send", "args": {"chat": "g1", "text": "好", "reply_to": "m2"}, "request_id": "r1"})
+        self.assertEqual(self.backend.sent, [("g1", "好", "m1")])
+        # A reply whose topic's first message was never seen still says it goes into a topic.
+        self.c.on_message(message("m3", "g1", 3, kind="group", text="补一句", root="m_old", parent="m_old"))
+        card = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": "好", "reply_to": "m3"}})
+        self.assertIn("（发在它所在的话题里）", card["summary"])
+
     def test_an_agent_reply_mentions_only_a_known_participant(self):
         self.sign_in()
         self.c.on_message(message("m0", "g1", 1, sender="7001", text="小明", kind="group"))
@@ -736,7 +823,7 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(target_id, "m2")
 
         card = self.c.actions_describe({"name": "larkx_send", "args": {"chat": "g1", "text": "收到", "reply_to": target_id}})
-        self.assertIn("回复：小明 的消息「三点可以」（发在这条消息的话题里）", card["summary"])
+        self.assertIn("回复：小明 的消息「三点可以」（发在 小明 的「周五开会吗」这个话题里）", card["summary"])
         self.assertTrue(card["summary"].endswith("内容（全文）：\n收到"))
 
         self.c.actions_do({"name": "larkx_send", "args": {"chat": "g1", "text": "收到", "reply_to": target_id}, "request_id": "r_topic"})

@@ -323,7 +323,7 @@ class ConnectorMediaTest(Files):
         args = {"chat": "g1", "text": "给", "image": self.image, "reply_to": "m2"}
         card = self.describe(args)
         self.assertEqual(card["action"]["visible"], "群『项目群』里的所有人")
-        self.assertIn("回复：小明 的消息「在这」（发在这条消息的话题里）", card["summary"])
+        self.assertIn("回复：小明 的消息「在这」（发在 小明 的「截图发一下」这个话题里）", card["summary"])
         self.do(args)
         self.assertEqual(self.backend.sent, [("g1", "给", "m1")])
         self.assertEqual(self.backend.media_sent[0][0], "g1")

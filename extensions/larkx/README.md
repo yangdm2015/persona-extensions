@@ -4,7 +4,7 @@ Feishu as yourself, through [LarkAgentX](https://github.com/cv-cat/LarkAgentX): 
 
 Read this before installing:
 
-- **Hub compatibility.** larkx 0.4.9 requires Persona Hub build `202611250000` or later and groups settings into connection, channel, inbox, and advanced sections. The official catalog keeps larkx 0.4.1 available for earlier Hubs.
+- **Hub compatibility.** larkx 0.4.10 requires Persona Hub build `202611250000` or later and groups settings into connection, channel, inbox, and advanced sections. The official catalog keeps larkx 0.4.1 available for earlier Hubs.
 - **Unofficial protocol.** LarkAgentX reverse-engineers the Feishu web client. It can break whenever Feishu changes, it may not fit Feishu's terms of use, and the account can be flagged. Whether to use it is the account owner's call; for a company account, check the company's rules first.
 - **Not in the package.** LarkAgentX has no license, so neither this repository nor the package carries its code. On first start the program downloads it from GitHub at the commit in [`src/larkx_persona/upstream.json`](src/larkx_persona/upstream.json) and checks every file's SHA-256, then installs its dependencies from the hash-locked [`requirements.txt`](requirements.txt).
 - **The sign-in is a full web session.** It stays in the hub's encrypted secret store, never in a file or the log.
@@ -16,7 +16,7 @@ Read this before installing:
 
 ## Send real mentions
 
-`larkx_send` accepts `mentions: [{id, name}]` using the exact person or bot and numeric id returned by `larkx_members` or `larkx_search`; write `@name` literally in `text` for each target. It builds a rich-text AT element and the notification user-id list, so the target gets a real mention rather than plain text. Without `mentions`, an @name stays ordinary text and the original send path is unchanged. Assistant replies resolve exact names from the chat's member/bot roster (via `PullChatChattersRequest`) as well as recent senders and historical mentions; unknown or ambiguous names are never guessed.
+`larkx_send` and `larkx_send_dm` accept `mentions: [{id, name}]` using the exact person or bot and numeric id returned by `larkx_members` or `larkx_search`; write `@name` literally in `text` for each target. Either half may be left out: a name alone resolves to the one chat member, recent sender or recently mentioned person with that name (refused when there is none or more than one), and an id alone takes the name that person goes by in the chat. The confirmation card lists everyone who will be mentioned, and a `reply_to` card names the topic the reply goes into. It builds a rich-text AT element and the notification user-id list, so the target gets a real mention rather than plain text. Without `mentions`, an @name stays ordinary text and the original send path is unchanged. Assistant replies resolve exact names from the chat's member/bot roster (via `PullChatChattersRequest`) as well as recent senders and historical mentions; unknown or ambiguous names are never guessed.
 
 ## Send Markdown rich text
 
