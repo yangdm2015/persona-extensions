@@ -323,7 +323,7 @@ class ConnectorMediaTest(Files):
         args = {"chat": "g1", "text": "给", "image": self.image, "reply_to": "m2"}
         card = self.describe(args)
         self.assertEqual(card["action"]["visible"], "群『项目群』里的所有人")
-        self.assertIn("回复：小明 的消息「在这」（发在这条消息的话题里）", card["summary"])
+        self.assertIn("回复：小明 的消息「在这」（发在 小明 的「截图发一下」这个话题里）", card["summary"])
         self.do(args)
         self.assertEqual(self.backend.sent, [("g1", "给", "m1")])
         self.assertEqual(self.backend.media_sent[0][0], "g1")
@@ -535,12 +535,31 @@ class ConnectorMediaTest(Files):
             self.do(args)
         self.nothing_left_the_machine()
 
+    def test_a_card_with_a_picture_sends_to_whom_it_showed_even_after_a_failed_one(self):
+        self.backend.members["g1"] = [{"id": "7001", "name": "小明", "real_name": "小明", "kind": "user"}]
+        args = {"chat": "g1", "text": "@小明 看下", "image": self.image, "mentions": [{"name": "小明"}]}
+        self.assertIn("小明（7001）", self.describe(args)["summary"])
+        # Another 小明 replaces 7001, and the same card asked for again fails on the picture: nothing it resolved is kept.
+        self.backend.members["g1"] = [{"id": "7002", "name": "小明", "real_name": "小明", "kind": "user"}]
+        self.c._members_cache.clear()
+        self.write("out/shot.png", b"not a picture")
+        with self.assertRaises(RpcError):
+            self.describe(args)
+        self.write("out/shot.png", png())
+        # An upload that fails gives the card back, people and all, for the same request to run again.
+        self.backend.upload_error = RuntimeError("network")
+        with self.assertRaises(RpcError):
+            self.do(args)
+        self.backend.upload_error = None
+        self.do(args)
+        self.assertEqual(self.backend.sent[-1][3], [{"id": "7001", "name": "小明"}])
+
     def test_old_cards_are_dropped(self):
         args = {"chat": "c1", "image": self.image}
         self.describe(args)
         key = next(iter(self.c._cards))
-        at, shown = self.c._cards[key]
-        self.c._cards[key] = (at - 2 * 86400, shown)
+        shown = self.c._cards[key]
+        self.c._cards[key] = (shown[0] - 2 * 86400,) + shown[1:]
         with self.assertRaises(RpcError) as e:
             self.do(args)
         self.assertIn("确认卡", e.exception.message)
